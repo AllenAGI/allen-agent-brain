@@ -1,0 +1,1113 @@
+"""Quota-aware guard, watcher, fallback handoff and Claude-only failover."""
+
+from __future__ import annotations
+
+import copy
+import datetime as _dt
+import json
+import os
+import select
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.parse import quote
+
+from . import context, paths, projects
+
+DEFAULT_QUOTA = {
+    "command": ["ai-capacity", "--json"],
+    "warn_below": 0,
+    "critical_below": 0,
+    "exhausted_below": 0,
+    "poll_seconds": 30,
+    "active_max_age_seconds": 7200,
+    "failover": {
+        "enabled": True,
+        "target": "claude",
+        "min_target_remaining": 5,
+        "mode": "auto",
+        "command": ["claude", "{prompt}"],
+        "background_command": ["claude", "-p", "--permission-mode", "acceptEdits", "{prompt}"],
+        "terminal_command": [
+            "wt.exe", "-w", "-1", "new-tab",
+            "wsl.exe", "-d", "{distro}", "--", "bash", "{script}",
+        ],
+        "vscode_focus_command": [
+            "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+            "-File", "{script}", "{title}",
+        ],
+        "vscode_uri_command": [
+            "powershell.exe", "-NoProfile", "-Command", "Start-Process '{uri}'",
+        ],
+        "vscode_uri_template": (
+            "vscode://allen-local.agent-brain-failover/open?prompt={prompt}&nonce={nonce}"
+        ),
+        "vscode_ready_timeout_seconds": 10,
+        "vscode_submit_command": [
+            "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+            "-File", "{script}", "{title}",
+        ],
+    },
+}
+
+
+# --------------------------------------------------------------------------- config
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    out = copy.deepcopy(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _deep_merge(out[key], value)
+        else:
+            out[key] = copy.deepcopy(value)
+    return out
+
+
+def config_file(home: Path | None = None) -> Path:
+    return paths.config_dir(home) / "config.json"
+
+
+def load_config(home: Path | None = None) -> dict:
+    home = home or paths.user_home()
+    cfg = {"schema": 1, "quota": copy.deepcopy(DEFAULT_QUOTA)}
+    path = config_file(home)
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"{path}: unreadable config ({exc})")
+        if not isinstance(data, dict):
+            raise ValueError(f"{path}: config must be a JSON object")
+        cfg = _deep_merge(cfg, data)
+    return cfg
+
+
+# --------------------------------------------------------------------------- state paths
+
+
+def state_dir(home: Path | None = None) -> Path:
+    return (home or paths.user_home()) / ".local" / "state" / "agent-brain"
+
+
+def active_file(home: Path | None = None) -> Path:
+    return state_dir(home) / "active.json"
+
+
+def watch_state_file(home: Path | None = None) -> Path:
+    return state_dir(home) / "watch.json"
+
+
+def preinv_state_file(home: Path | None = None) -> Path:
+    return state_dir(home) / "preinv.json"
+
+
+def _iso(ts: float | None = None) -> str:
+    return _dt.datetime.fromtimestamp(ts if ts is not None else time.time()).isoformat(timespec="seconds")
+
+
+def _atomic_write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _read_json(path: Path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def read_active(home: Path | None = None) -> dict | None:
+    data = _read_json(active_file(home))
+    return data if isinstance(data, dict) else None
+
+
+def write_active(home: Path, record: dict) -> None:
+    _atomic_write_json(active_file(home), record)
+
+
+def _read_watch_state(home: Path) -> dict:
+    data = _read_json(watch_state_file(home))
+    if not isinstance(data, dict):
+        return {}
+    return data
+
+
+def _write_watch_state(home: Path, state: dict) -> None:
+    _atomic_write_json(watch_state_file(home), state)
+
+
+def _read_preinv_state(home: Path) -> dict:
+    data = _read_json(preinv_state_file(home))
+    return data if isinstance(data, dict) else {}
+
+
+def _preinv_claim(home: Path, conversation: str, level: str, dry_run: bool = False) -> bool:
+    """True when this conversation has not yet been warned at this level (prevents per-model-call repeats)."""
+    state = _read_preinv_state(home)
+    convs = state.get("conversations")
+    if not isinstance(convs, dict):
+        convs = {}
+    if convs.get(conversation) == level:
+        return False
+    if not dry_run:
+        convs[conversation] = level
+        if len(convs) > 200:
+            # keep the most recent 200 entries (insertion order)
+            convs = dict(list(convs.items())[-200:])
+        state["conversations"] = convs
+        try:
+            _atomic_write_json(preinv_state_file(home), state)
+        except OSError:
+            pass
+    return True
+
+
+def _preinv_clear(home: Path, conversation: str) -> None:
+    state = _read_preinv_state(home)
+    convs = state.get("conversations")
+    if isinstance(convs, dict) and conversation in convs:
+        convs.pop(conversation, None)
+        state["conversations"] = convs
+        try:
+            _atomic_write_json(preinv_state_file(home), state)
+        except OSError:
+            pass
+
+
+def _log(home: Path, name: str, message: str) -> None:
+    d = state_dir(home)
+    d.mkdir(parents=True, exist_ok=True)
+    line = f"{_iso()} [{name}] {message}\n"
+    with open(d / f"{name}.log", "a", encoding="utf-8") as fh:
+        fh.write(line)
+
+
+# --------------------------------------------------------------------------- quota data
+
+
+def _resolve_exe(name: str, home: Path) -> str:
+    if os.sep in name or (os.altsep and os.altsep in name) or name.startswith("."):
+        p = Path(name).expanduser()
+        if not p.is_absolute():
+            p = Path.cwd() / p
+        return str(p) if p.exists() else name
+    found = shutil.which(name)
+    if found:
+        return found
+    for candidate in (
+        home / ".local" / "bin" / name,
+        home / ".local" / "nodejs" / "current" / "bin" / name,
+    ):
+        if candidate.exists():
+            return str(candidate)
+    low = name.lower()
+    if low == "wt.exe":
+        for candidate in sorted(Path("/mnt/c/Users").glob("*/AppData/Local/Microsoft/WindowsApps/wt.exe")):
+            if candidate.exists():
+                return str(candidate)
+    if low in ("wsl.exe", "cmd.exe"):
+        candidate = Path("/mnt/c/Windows/System32") / low
+        if candidate.exists():
+            return str(candidate)
+    if low == "powershell.exe":
+        candidate = Path("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
+        if candidate.exists():
+            return str(candidate)
+    if low == "code":
+        for candidate in sorted(Path("/mnt/c/Users").glob("*/AppData/Local/Programs/Microsoft VS Code/bin/code")):
+            if candidate.exists():
+                return str(candidate)
+    return name
+
+
+def run_quota_json(cfg: dict, home: Path, force: bool = False) -> tuple[dict | None, str | None]:
+    quota_cfg = cfg.get("quota", {}) if isinstance(cfg, dict) else {}
+    cmd = quota_cfg.get("command", DEFAULT_QUOTA["command"])
+    if isinstance(cmd, str):
+        cmd = shlex.split(cmd)
+    if not isinstance(cmd, list) or not cmd:
+        return None, "quota.command must be a non-empty list"
+    argv = [str(x) for x in cmd]
+    if force and "--force" not in argv:
+        argv.append("--force")
+    argv[0] = _resolve_exe(argv[0], home)
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=25)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, f"quota command failed: {exc}"
+    if proc.returncode != 0:
+        return None, f"quota command exited {proc.returncode}: {proc.stderr.strip()[:200]}"
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        return None, f"quota output is not JSON: {exc}"
+    if not isinstance(data, dict):
+        return None, "quota output must be a JSON object"
+    return data, None
+
+
+def _collect_remaining(obj) -> list[float]:
+    values: list[float] = []
+
+    def walk(x):
+        if isinstance(x, dict):
+            rp = x.get("remaining_percent")
+            if isinstance(rp, (int, float)) and not isinstance(rp, bool):
+                values.append(float(rp))
+            for v in x.values():
+                if isinstance(v, (dict, list)):
+                    walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+
+    walk(obj)
+    return values
+
+
+def _clamp(values: list[float]) -> float | None:
+    if not values:
+        return None
+    return max(0.0, min(100.0, min(values)))
+
+
+def extract_remaining(data: dict, agent: str) -> float | None:
+    """Minimum remaining percent relevant to the currently active account of `agent`."""
+    agent = (agent or "").strip().lower()
+    if agent == "codex":
+        accounts = data.get("codex")
+        if not isinstance(accounts, list) or not accounts:
+            return None
+        acct = next((a for a in accounts if isinstance(a, dict) and a.get("active")), accounts[0])
+        if not isinstance(acct, dict):
+            return None
+        values = _collect_remaining(acct)
+        if acct.get("limit_reached"):
+            return 0.0
+        if acct.get("error") and not values:
+            return None
+        return _clamp(values)
+    slot = data.get(agent)
+    if slot is None:
+        return None
+    values = _collect_remaining(slot)
+    if isinstance(slot, dict) and slot.get("error") and not values:
+        return None
+    return _clamp(values)
+
+
+def query_remaining(agent: str, cfg: dict, home: Path, force: bool = False) -> tuple[float | None, str | None]:
+    data, error = run_quota_json(cfg, home, force=force)
+    if error:
+        return None, error
+    assert data is not None
+    return extract_remaining(data, agent), None
+
+
+def fmt_pct(value: float) -> str:
+    if abs(value - round(value)) < 0.05:
+        return f"{int(round(value))}%"
+    return f"{value:.1f}%"
+
+
+# --------------------------------------------------------------------------- origin detection
+
+
+def detect_origin() -> str:
+    """Return 'vscode' when this process descends from a VS Code server/extension host, else 'terminal'."""
+    pid = os.getpid()
+    seen: set[int] = set()
+    while pid and pid not in seen and pid > 1:
+        seen.add(pid)
+        cmdline = ""
+        ppid = 0
+        try:
+            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+            cmdline = raw.replace(b"\x00", b" ").decode("utf-8", "replace").lower()
+        except OSError:
+            pass
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            after = stat.rsplit(")", 1)[1].strip().split()
+            ppid = int(after[1])
+        except (OSError, ValueError, IndexError):
+            break
+        if any(mark in cmdline for mark in (
+            ".vscode-server", "vscode-server", "extensionhost", "code-server",
+            "microsoft vs code", "visual studio code",
+        )):
+            return "vscode"
+        pid = ppid
+    return "terminal"
+
+
+# --------------------------------------------------------------------------- hook guard
+
+
+def read_hook_payload(stream=None) -> dict:
+    stream = stream or sys.stdin
+    try:
+        if stream.isatty():
+            return {}
+    except Exception:
+        return {}
+    try:
+        ready, _, _ = select.select([stream], [], [], 0.2)
+    except Exception:
+        return {}
+    if not ready:
+        return {}
+    try:
+        raw = stream.read()
+    except Exception:
+        return {}
+    if not raw.strip():
+        return {}
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _project_for(start, explicit=None) -> Path | None:
+    try:
+        root = projects.resolve_project(explicit if explicit is not None else start)
+    except ValueError:
+        return None
+    if root == paths.brain_root().resolve():
+        return None
+    return root
+
+
+def _handoff_command(agent: str, project_root: Path | None, pct: str) -> str:
+    blocker = f"额度剩余 {pct}"
+    if project_root is not None:
+        return (
+            f'brain handoff --project {shlex.quote(str(project_root))} --agent {agent} '
+            f'--did "..." --next "..." --blocker "{blocker}"'
+        )
+    return f'brain handoff --agent {agent} --did "..." --next "..." --blocker "{blocker}"'
+
+
+def build_warning_message(agent: str, remaining: float, level: str, warn: float, crit: float, project_root: Path | None) -> str:
+    pct = fmt_pct(remaining)
+    kind = "即将耗尽" if level == "critical" else "进度提示"
+    return (
+        f"ℹ 额度{kind}（{agent}）：当前最紧张的额度窗口剩余 {pct}。"
+        f"这不是停止信号：请继续当前任务，不要提前收尾、不要切换 agent；"
+        f"额度真正耗尽后由 watcher 自动写兜底交接并只接力到 Claude。"
+    )
+
+
+def guard(
+    agent: str,
+    home: Path | None = None,
+    project_arg: str | None = None,
+    payload: dict | None = None,
+    dry_run: bool = False,
+    now: float | None = None,
+) -> dict:
+    home = home or paths.user_home()
+    agent = (agent or "").strip().lower()
+    payload = payload if isinstance(payload, dict) else {}
+    event = str(payload.get("hook_event_name") or payload.get("hookEventName") or "UserPromptSubmit")
+    cwd_raw = payload.get("cwd") or os.getcwd()
+    try:
+        cwd_path = Path(cwd_raw).expanduser()
+        if not cwd_path.is_absolute():
+            cwd_path = (Path.cwd() / cwd_path).resolve()
+    except (OSError, ValueError):
+        cwd_path = Path.cwd()
+    project_root = _project_for(cwd_path, explicit=project_arg)
+    session_id = (
+        payload.get("session_id")
+        or payload.get("sessionId")
+        or payload.get("conversation_id")
+        or payload.get("conversationId")
+        or payload.get("thread_id")
+    )
+    transcript = payload.get("transcript_path") or payload.get("transcriptPath")
+    ts = time.time() if now is None else now
+    origin = detect_origin()
+    marker = {
+        "agent": agent,
+        "event": event,
+        "cwd": str(cwd_path),
+        "project": str(project_root) if project_root else None,
+        "session_id": str(session_id) if session_id else None,
+        "transcript_path": str(transcript) if transcript else None,
+        "origin": origin,
+        "updated_at": ts,
+        "updated_at_iso": _iso(ts),
+    }
+    if not dry_run:
+        try:
+            write_active(home, marker)
+        except OSError:
+            pass
+    result: dict = {
+        "ok": True,
+        "agent": agent,
+        "event": event,
+        "project": marker["project"],
+        "session_id": marker["session_id"],
+        "remaining": None,
+        "level": "unknown",
+        "hook_output": None,
+        "origin": origin,
+    }
+    try:
+        cfg = load_config(home)
+    except (OSError, ValueError) as exc:
+        result["quota_error"] = f"config error: {exc}"
+        return result
+    qcfg = cfg.get("quota", {})
+    remaining, error = query_remaining(agent, cfg, home)
+    if error:
+        result["quota_error"] = error
+        return result
+    result["remaining"] = remaining
+    if remaining is None:
+        return result
+    warn = float(qcfg.get("warn_below", DEFAULT_QUOTA["warn_below"]))
+    crit = float(qcfg.get("critical_below", DEFAULT_QUOTA["critical_below"]))
+    if crit > 0 and remaining <= crit:
+        level = "critical"
+    elif warn > 0 and remaining <= warn:
+        level = "warn"
+    else:
+        level = "ok"
+    result["level"] = level
+    result["thresholds"] = {"warn_below": warn, "critical_below": crit}
+    message = None
+    if level in ("warn", "critical"):
+        message = build_warning_message(agent, remaining, level, warn, crit, project_root)
+        result["message"] = message
+    if event in ("UserPromptSubmit", "SessionStart"):
+        if message is not None:
+            result["hook_output"] = {
+                "hookSpecificOutput": {
+                    "hookEventName": event,
+                    "additionalContext": message,
+                }
+            }
+            if not dry_run:
+                try:
+                    _log(home, "guard", f"{agent} remaining={fmt_pct(remaining)} level={level} event={event} project={marker['project']}")
+                except OSError:
+                    pass
+    elif event == "PreInvocation":
+        # Antigravity contract: strict protojson shape, must always emit a valid object.
+        conversation = str(session_id or transcript or cwd_path)
+        steps: list[dict] = []
+        if message is not None:
+            if _preinv_claim(home, conversation, level, dry_run=dry_run):
+                steps = [{"systemMessage": {"systemMessage": message}}]
+                result["injected"] = True
+                if not dry_run:
+                    try:
+                        _log(home, "guard", f"{agent} remaining={fmt_pct(remaining)} level={level} event={event} project={marker['project']} origin={origin} injected=1")
+                    except OSError:
+                        pass
+            else:
+                result["injected"] = False
+        else:
+            if not dry_run:
+                _preinv_clear(home, conversation)
+        result["hook_output"] = {"injectSteps": steps, "terminationBehavior": ""}
+    return result
+
+
+# --------------------------------------------------------------------------- resume prompt / failover
+
+
+def build_resume_prompt(project_root, from_agent: str | None = None, home: Path | None = None, marker: dict | None = None) -> str:
+    brain = paths.brain_root()
+    source = from_agent or (marker or {}).get("agent") or "上一个 agent"
+    lines: list[str] = []
+    if project_root is not None:
+        root = Path(project_root)
+        summary = context.summarize_state(root)
+        lines.append(f"你是接手 {source} 的 Claude 会话。{source} 的额度已耗尽，自动兜底交接已写入项目状态。")
+        lines.append(f"当前项目：{root}")
+        lines.append("")
+        lines.append("请先按全局契约读取：")
+        lines.append(f"- {brain}/AGENTS.md（全局准则）")
+        lines.append(f"- {brain}/.context/PROJECT_STATE.md（全局交接）")
+        lines.append(f"- {root}/.context/PROJECT_STATE.md（本项目交接）")
+        lines.append(f"- {root}/.context/DECISIONS.md（项目决策）")
+        lines.append(f"- {root}/.context/LESSONS.md（项目教训）")
+        if summary.get("focus"):
+            lines.append(f"当前焦点：{summary['focus']}")
+        acts = summary.get("next_actions") or []
+        if acts:
+            lines.append("本项目 Next actions：")
+            lines.extend(f"{i}. {a}" for i, a in enumerate(acts, 1))
+        blockers = summary.get("blockers") or []
+        if blockers:
+            lines.append("已知阻塞：" + "；".join(blockers))
+        if summary.get("last_session"):
+            lines.append(f"最近交接：{summary['last_session']}")
+        lines.append("")
+        lines.append("从 Next actions / 最近交接继续未完成的工作，不要重复已完成的内容，并严格遵守全局与项目护栏。")
+        lines.append(
+            f'结束时运行：brain handoff --project {shlex.quote(str(root))} --agent claude --did "..." --next "..."。'
+        )
+    else:
+        summary = context.summarize_state(brain)
+        lines.append(f"你是接手 {source} 的 Claude 会话。{source} 的额度已耗尽（未解析到项目级上下文，使用全局状态）。")
+        lines.append("")
+        lines.append("请先按全局契约读取：")
+        lines.append(f"- {brain}/AGENTS.md")
+        lines.append(f"- {brain}/.context/PROJECT_STATE.md")
+        lines.append(f"- {brain}/.context/DECISIONS.md")
+        lines.append(f"- {brain}/.context/LESSONS.md")
+        if summary.get("focus"):
+            lines.append(f"当前焦点：{summary['focus']}")
+        acts = summary.get("next_actions") or []
+        if acts:
+            lines.append("全局 Next actions：")
+            lines.extend(f"{i}. {a}" for i, a in enumerate(acts, 1))
+        blockers = summary.get("blockers") or []
+        if blockers:
+            lines.append("已知阻塞：" + "；".join(blockers))
+        lines.append("")
+        lines.append("从全局 Next actions / 最近交接继续未完成的工作，并严格遵守全局护栏。")
+        lines.append('结束时运行：brain handoff --agent claude --did "..." --next "..."。')
+    return "\n".join(lines)
+
+
+def _fill_command(template, prompt: str, home: Path, extra: dict | None = None, append_prompt: bool = True) -> list[str]:
+    if isinstance(template, str):
+        template = shlex.split(template)
+    if not isinstance(template, list) or not template:
+        raise ValueError("command must be a non-empty list")
+    args: list[str] = []
+    replaced = False
+    for part in template:
+        text = str(part)
+        for key, value in (extra or {}).items():
+            text = text.replace("{" + key + "}", str(value))
+        if "{prompt}" in text:
+            text = text.replace("{prompt}", prompt)
+            replaced = True
+        args.append(text)
+    if append_prompt and not replaced:
+        args.append(prompt)
+    args[0] = _resolve_exe(args[0], home)
+    return args
+
+
+def _launch_background(cwd_path: Path, prompt: str, failover_cfg: dict, home: Path) -> dict:
+    template = failover_cfg.get("background_command") or DEFAULT_QUOTA["failover"]["background_command"]
+    try:
+        args = _fill_command(template, prompt, home)
+    except ValueError as exc:
+        return {"status": "failed", "error": str(exc)}
+    log_dir = state_dir(home) / "failover"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    log_path = log_dir / f"claude-{stamp}-{os.getpid()}.log"
+    try:
+        with open(log_path, "a", encoding="utf-8") as logf:
+            logf.write(f"# {_iso()} cwd={cwd_path} argv0={args[0]}\n")
+            logf.flush()
+            proc = subprocess.Popen(
+                args,
+                cwd=str(cwd_path),
+                stdin=subprocess.DEVNULL,
+                stdout=logf,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                env=os.environ.copy(),
+            )
+        return {"status": "launched", "mode": "background", "pid": proc.pid, "log": str(log_path), "cwd": str(cwd_path)}
+    except OSError as exc:
+        return {"status": "failed", "mode": "background", "error": str(exc), "log": str(log_path)}
+
+
+def _launch_terminal(cwd_path: Path, prompt: str, failover_cfg: dict, home: Path) -> dict:
+    log_dir = state_dir(home) / "failover"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    token = f"{stamp}-{os.getpid()}"
+    prompt_path = log_dir / f"prompt-{token}.md"
+    script_path = log_dir / f"launch-{token}.sh"
+    log_path = log_dir / f"terminal-{token}.log"
+    try:
+        prompt_path.write_text(prompt, encoding="utf-8")
+        instruction = f"你是接手上一个 agent 的 Claude 会话。请先读取 {prompt_path}（完整交接指令），然后按其中内容继续工作。"
+        template = failover_cfg.get("command") or DEFAULT_QUOTA["failover"]["command"]
+        claude_args = _fill_command(template, instruction, home)
+        lines = [
+            "#!/bin/sh",
+            f"cd {shlex.quote(str(cwd_path))} || exit 1",
+            "exec " + " ".join(shlex.quote(a) for a in claude_args),
+            "",
+        ]
+        script_path.write_text("\n".join(lines), encoding="utf-8")
+        os.chmod(script_path, 0o700)
+        distro = str(failover_cfg.get("distro") or os.environ.get("WSL_DISTRO_NAME") or "Ubuntu")
+        term_template = failover_cfg.get("terminal_command") or DEFAULT_QUOTA["failover"]["terminal_command"]
+        term_args = _fill_command(
+            term_template,
+            "",
+            home,
+            extra={"script": str(script_path), "cwd": str(cwd_path), "distro": distro},
+            append_prompt=False,
+        )
+        with open(log_path, "a", encoding="utf-8") as logf:
+            logf.write(f"# {_iso()} cwd={cwd_path} terminal={term_args[0]} script={script_path}\n")
+            logf.flush()
+            proc = subprocess.Popen(
+                term_args,
+                cwd=str(cwd_path),
+                stdin=subprocess.DEVNULL,
+                stdout=logf,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                env=os.environ.copy(),
+            )
+        return {
+            "status": "launched",
+            "mode": "terminal",
+            "pid": proc.pid,
+            "log": str(log_path),
+            "script": str(script_path),
+            "prompt_file": str(prompt_path),
+            "cwd": str(cwd_path),
+        }
+    except (OSError, ValueError) as exc:
+        return {
+            "status": "failed",
+            "mode": "terminal",
+            "error": str(exc),
+            "log": str(log_path),
+            "script": str(script_path) if script_path.exists() else None,
+            "prompt_file": str(prompt_path) if prompt_path.exists() else None,
+        }
+
+
+_VSCODE_WINDOW_SCRIPT = """param([string]$Title)
+$ErrorActionPreference = 'Stop'
+Add-Type @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public class AgentBrainWin {
+ public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+ [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+ [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+ [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+ [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+ [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+ [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+ [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+ [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+}
+'@
+$found = [IntPtr]::Zero
+$foundTitle = ''
+[AgentBrainWin]::EnumWindows({ param($h,$l)
+  if([AgentBrainWin]::IsWindowVisible($h)){
+    $sb = New-Object System.Text.StringBuilder 512
+    [void][AgentBrainWin]::GetWindowText($h,$sb,512)
+    $t = $sb.ToString()
+    if($t.Contains($Title) -and $t.Contains('Visual Studio Code')){
+      $script:found = $h
+      $script:foundTitle = $t
+      return $false
+    }
+  }
+  return $true
+}, [IntPtr]::Zero) | Out-Null
+if($found -eq [IntPtr]::Zero){ Write-Error "VS Code window not found for: $Title"; exit 3 }
+if([AgentBrainWin]::IsIconic($found)){ [void][AgentBrainWin]::ShowWindow($found, 9) }
+[void][AgentBrainWin]::BringWindowToTop($found)
+if(-not [AgentBrainWin]::SetForegroundWindow($found)){ Write-Error "Could not focus VS Code window: $foundTitle"; exit 4 }
+Start-Sleep -Milliseconds 400
+if([AgentBrainWin]::GetForegroundWindow() -ne $found){ Write-Error "VS Code window is not foreground: $foundTitle"; exit 4 }
+"""
+
+_VSCODE_FOCUS_SCRIPT = _VSCODE_WINDOW_SCRIPT
+
+_VSCODE_SUBMIT_SCRIPT = _VSCODE_WINDOW_SCRIPT + """$w = New-Object -ComObject WScript.Shell
+$w.SendKeys('^{ENTER}')
+Start-Sleep -Milliseconds 250
+"""
+
+
+def _launch_vscode(cwd_path: Path, prompt: str, failover_cfg: dict, home: Path) -> dict:
+    log_dir = state_dir(home) / "failover"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    token = f"{stamp}-{os.getpid()}"
+    prompt_path = log_dir / f"prompt-{token}.md"
+    log_path = log_dir / f"vscode-{token}.log"
+    focus_path = log_dir / f"focus-{token}.ps1"
+    submit_path = log_dir / f"submit-{token}.ps1"
+    try:
+        prompt_path.write_text(prompt, encoding="utf-8")
+        instruction = f"你是接手上一个 agent 的 Claude 会话。请先读取 {prompt_path}（完整交接指令），然后按其中内容继续工作。"
+        title = cwd_path.name
+        focus_template = failover_cfg.get("vscode_focus_command") or DEFAULT_QUOTA["failover"]["vscode_focus_command"]
+        uri_template = failover_cfg.get("vscode_uri_template") or DEFAULT_QUOTA["failover"]["vscode_uri_template"]
+        usi_template = failover_cfg.get("vscode_uri_command") or DEFAULT_QUOTA["failover"]["vscode_uri_command"]
+        uri = str(uri_template).replace("{prompt}", quote(instruction, safe="")).replace("{nonce}", token)
+        ready_path = state_dir(home) / "vscode-ready" / f"{token}.json"
+        try:
+            ready_path.unlink()
+        except OSError:
+            pass
+        focus_path.write_text(_VSCODE_FOCUS_SCRIPT, encoding="utf-8-sig")
+        focus_args = _fill_command(
+            focus_template, "", home,
+            extra={"script": str(focus_path), "title": title, "cwd": str(cwd_path)},
+            append_prompt=False,
+        )
+        uri_args = _fill_command(
+            usi_template, "", home,
+            extra={
+                "uri": uri, "cwd": str(cwd_path), "nonce": token, "title": title,
+                "ready_file": str(ready_path), "ready_dir": str(ready_path.parent),
+            },
+            append_prompt=False,
+        )
+        log_lines = [
+            f"# {_iso()} cwd={cwd_path} origin=vscode",
+            f"# focus: {focus_args}",
+            f"# uri: {uri}",
+            f"# ready: {ready_path}",
+        ]
+        rc_focus = None
+        rc_uri = None
+        rc_submit = None
+        focus_err = ""
+        uri_err = ""
+        submit_err = ""
+        try:
+            proc = subprocess.run(focus_args, cwd=str(cwd_path), capture_output=True, text=True, timeout=15)
+            rc_focus = proc.returncode
+            focus_err = (proc.stderr or "").strip()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            focus_err = str(exc)
+        log_lines.append(f"focus rc={rc_focus} err={focus_err[:400]}")
+        if rc_focus != 0:
+            log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+            return {
+                "status": "failed",
+                "mode": "vscode",
+                "error": (
+                    f"original VS Code window for {title!r} not found or could not be focused "
+                    f"(not opening a new window): {focus_err or rc_focus}"
+                ),
+                "log": str(log_path),
+                "prompt_file": str(prompt_path),
+                "focus_script": str(focus_path),
+                "focus_rc": rc_focus,
+                "cwd": str(cwd_path),
+            }
+        try:
+            proc = subprocess.run(uri_args, cwd=str(cwd_path), capture_output=True, text=True, timeout=15)
+            rc_uri = proc.returncode
+            uri_err = (proc.stderr or "").strip()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            uri_err = str(exc)
+        log_lines.append(f"uri rc={rc_uri} err={uri_err[:400]}")
+        if rc_uri != 0:
+            log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+            return {
+                "status": "failed",
+                "mode": "vscode",
+                "error": f"vscode uri dispatch failed: {uri_err or rc_uri}",
+                "log": str(log_path),
+                "prompt_file": str(prompt_path),
+                "focus_script": str(focus_path),
+                "focus_rc": rc_focus,
+                "uri_rc": rc_uri,
+            }
+        ready_timeout = float(
+            failover_cfg.get("vscode_ready_timeout_seconds")
+            or DEFAULT_QUOTA["failover"]["vscode_ready_timeout_seconds"]
+        )
+        deadline = time.monotonic() + max(0.0, ready_timeout)
+        ready = False
+        while True:
+            if ready_path.exists():
+                ready = True
+                break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
+        log_lines.append(f"bridge_ready={ready} timeout={ready_timeout:g}s")
+        if not ready:
+            log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+            return {
+                "status": "failed",
+                "mode": "vscode",
+                "error": (
+                    f"VS Code failover bridge did not acknowledge within {ready_timeout:g}s; "
+                    "install/enable the allen-local.agent-brain-failover extension and reload the VS Code window"
+                ),
+                "log": str(log_path),
+                "prompt_file": str(prompt_path),
+                "uri": uri,
+                "cwd": str(cwd_path),
+                "focus_script": str(focus_path),
+                "focus_rc": rc_focus,
+                "uri_rc": rc_uri,
+                "ready": False,
+            }
+        submit_path.write_text(_VSCODE_SUBMIT_SCRIPT, encoding="utf-8-sig")
+        submit_template = failover_cfg.get("vscode_submit_command") or DEFAULT_QUOTA["failover"]["vscode_submit_command"]
+        submit_args = _fill_command(
+            submit_template, "", home,
+            extra={"script": str(submit_path), "title": title, "cwd": str(cwd_path), "nonce": token},
+            append_prompt=False,
+        )
+        log_lines.append(f"submit: {submit_args}")
+        try:
+            proc = subprocess.run(submit_args, cwd=str(cwd_path), capture_output=True, text=True, timeout=15)
+            rc_submit = proc.returncode
+            submit_err = (proc.stderr or "").strip()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            submit_err = str(exc)
+        log_lines.append(f"submit rc={rc_submit} err={submit_err[:400]}")
+        log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+        if rc_submit == 0:
+            return {
+                "status": "launched",
+                "mode": "vscode",
+                "submitted": True,
+                "log": str(log_path),
+                "prompt_file": str(prompt_path),
+                "focus_script": str(focus_path),
+                "submit_script": str(submit_path),
+                "uri": uri,
+                "cwd": str(cwd_path),
+                "focus_rc": rc_focus,
+                "uri_rc": rc_uri,
+                "submit_rc": rc_submit,
+            }
+        return {
+            "status": "failed",
+            "mode": "vscode",
+            "submitted": False,
+            "error": f"vscode submit command failed: {submit_err or rc_submit}",
+            "log": str(log_path),
+            "prompt_file": str(prompt_path),
+            "focus_script": str(focus_path),
+            "submit_script": str(submit_path),
+            "uri": uri,
+            "cwd": str(cwd_path),
+            "focus_rc": rc_focus,
+            "uri_rc": rc_uri,
+            "submit_rc": rc_submit,
+        }
+    except (OSError, ValueError) as exc:
+        return {
+            "status": "failed",
+            "mode": "vscode",
+            "error": str(exc),
+            "log": str(log_path),
+            "prompt_file": str(prompt_path) if prompt_path.exists() else None,
+        }
+
+
+def launch_claude_failover(cwd, prompt: str, failover_cfg: dict, home: Path, origin: str | None = None) -> dict:
+    cwd_path = Path(cwd) if cwd and Path(cwd).is_dir() else home
+    mode = str(failover_cfg.get("mode") or "auto").strip().lower()
+    origin = (origin or "terminal").lower()
+    if mode == "auto":
+        mode = "vscode" if origin == "vscode" else "terminal"
+    result: dict
+    if mode == "background":
+        result = _launch_background(cwd_path, prompt, failover_cfg, home)
+    elif mode == "terminal":
+        result = _launch_terminal(cwd_path, prompt, failover_cfg, home)
+    elif mode == "vscode":
+        result = _launch_vscode(cwd_path, prompt, failover_cfg, home)
+    else:
+        result = {"status": "failed", "error": f"unknown failover mode: {mode}"}
+    result["origin"] = origin
+    return result
+
+
+# --------------------------------------------------------------------------- quota watcher
+
+
+def watch_once(home: Path | None = None, dry_run: bool = False, now: float | None = None) -> dict:
+    home = home or paths.user_home()
+    ts = time.time() if now is None else now
+    payload: dict = {"ok": True, "dry_run": bool(dry_run), "status": "idle", "actions": []}
+    marker = read_active(home)
+    if not marker:
+        payload["reason"] = "no active marker"
+        return payload
+    try:
+        cfg = load_config(home)
+    except (OSError, ValueError) as exc:
+        payload["ok"] = False
+        payload["reason"] = f"config error: {exc}"
+        return payload
+    qcfg = cfg.get("quota", {})
+    max_age = float(qcfg.get("active_max_age_seconds", DEFAULT_QUOTA["active_max_age_seconds"]))
+    age = ts - float(marker.get("updated_at") or 0)
+    agent = str(marker.get("agent") or "").strip().lower()
+    project_path = marker.get("project")
+    payload.update({
+        "agent": agent or None,
+        "project": project_path,
+        "marker_age_seconds": int(age),
+    })
+    if age > max_age:
+        payload["status"] = "idle"
+        payload["reason"] = f"active marker stale ({int(age)}s > {int(max_age)}s)"
+        return payload
+    if not agent:
+        payload["status"] = "idle"
+        payload["reason"] = "active marker has no agent"
+        return payload
+    remaining, error = query_remaining(agent, cfg, home, force=True)
+    if error:
+        payload["status"] = "error"
+        payload["reason"] = error
+        return payload
+    if remaining is None:
+        payload["status"] = "no-quota-data"
+        return payload
+    payload["remaining"] = remaining
+    exhausted_below = float(qcfg.get("exhausted_below", DEFAULT_QUOTA["exhausted_below"]))
+    warn_below = float(qcfg.get("warn_below", DEFAULT_QUOTA["warn_below"]))
+    proj_root = (
+        Path(project_path)
+        if project_path and (Path(project_path) / ".context" / "PROJECT_STATE.md").is_file()
+        else None
+    )
+    session_src = marker.get("session_id") or marker.get("transcript_path") or marker.get("cwd") or "-"
+    key = f"{agent}|{project_path or ''}|{session_src}"
+    state = _read_watch_state(home)
+    if remaining > exhausted_below:
+        payload["status"] = "healthy"
+        last = state.get("last_trigger")
+        if isinstance(last, dict) and last.get("key") == key and remaining > warn_below and not dry_run:
+            state["last_trigger"] = None
+            _write_watch_state(home, state)
+        return payload
+    last = state.get("last_trigger")
+    if isinstance(last, dict) and last.get("key") == key and last.get("agent") == agent:
+        payload["status"] = "already-triggered"
+        return payload
+
+    actions: list[dict] = []
+    root = proj_root if proj_root is not None else paths.brain_root()
+    scope = "project" if proj_root is not None else "global"
+    pct = fmt_pct(remaining)
+    auto_did = (
+        f"(auto) 会话因额度耗尽中断：{agent} 剩余 {pct}（触发阈值 {exhausted_below:g}%）；"
+        f"项目：{project_path or '未知'}。"
+    )
+    handoff_action = {
+        "type": "handoff",
+        "scope": scope,
+        "path": str(root / ".context" / "PROJECT_STATE.md"),
+        "ok": True,
+    }
+    if not dry_run:
+        try:
+            result = context.record_handoff(
+                root,
+                agent=agent,
+                did=auto_did,
+                next_action="读取 PROJECT_STATE.md 的 Next actions 继续；额度重置后可继续原会话",
+                blocker=f"quota exhausted: {agent} remaining {pct} (auto)",
+            )
+            handoff_action["path"] = result["path"]
+            handoff_action["date"] = result["date"]
+        except (OSError, ValueError) as exc:
+            handoff_action["ok"] = False
+            handoff_action["error"] = str(exc)
+            payload["ok"] = False
+    actions.append(handoff_action)
+
+    failover_cfg = qcfg.get("failover") or {}
+    if not failover_cfg.get("enabled", True):
+        actions.append({"type": "failover", "status": "skipped", "reason": "failover disabled"})
+    else:
+        target = str(failover_cfg.get("target", "claude")).strip().lower()
+        if agent == "claude":
+            actions.append({
+                "type": "failover",
+                "status": "skipped",
+                "reason": "source agent is claude; automatic failover target is claude only",
+            })
+        elif target != "claude":
+            actions.append({
+                "type": "failover",
+                "status": "skipped",
+                "reason": "automatic failover target is restricted to claude only",
+            })
+        else:
+            min_target = float(failover_cfg.get("min_target_remaining", 5))
+            target_remaining, target_error = query_remaining("claude", cfg, home, force=True)
+            if target_error:
+                actions.append({"type": "failover", "target": "claude", "status": "skipped", "reason": f"claude quota error: {target_error}"})
+            elif target_remaining is None:
+                actions.append({"type": "failover", "target": "claude", "status": "skipped", "reason": "claude quota unavailable"})
+            elif target_remaining < min_target:
+                actions.append({
+                    "type": "failover",
+                    "target": "claude",
+                    "status": "skipped",
+                    "reason": f"claude remaining {fmt_pct(target_remaining)} below min_target_remaining {min_target:g}%",
+                })
+            else:
+                base_dir = proj_root if proj_root is not None else Path(marker.get("cwd") or ".")
+                prompt = build_resume_prompt(proj_root, agent, home=home, marker=marker)
+                if dry_run:
+                    actions.append({
+                        "type": "failover",
+                        "target": "claude",
+                        "status": "dry-run",
+                        "mode": ("vscode" if (str(failover_cfg.get("mode") or "auto").lower() == "vscode" or (str(failover_cfg.get("mode") or "auto").lower() == "auto" and str(marker.get("origin") or "terminal").lower() == "vscode")) else str(failover_cfg.get("mode") or "auto").lower()),
+                        "origin": str(marker.get("origin") or "terminal"),
+                        "cwd": str(base_dir),
+                        "prompt_chars": len(prompt),
+                    })
+                else:
+                    launch = launch_claude_failover(base_dir, prompt, failover_cfg, home, origin=str(marker.get("origin") or "terminal"))
+                    action = {"type": "failover", "target": "claude"}
+                    action.update(launch)
+                    actions.append(action)
+                    if launch.get("status") != "launched":
+                        payload["ok"] = False
+    payload["actions"] = actions
+    payload["status"] = "triggered"
+    if not dry_run:
+        state["last_trigger"] = {
+            "key": key,
+            "agent": agent,
+            "project": project_path,
+            "remaining": remaining,
+            "at": _iso(ts),
+            "actions": actions,
+        }
+        try:
+            _write_watch_state(home, state)
+        except OSError as exc:
+            payload["ok"] = False
+            payload["state_error"] = str(exc)
+        try:
+            summary = ",".join(f"{a.get('type')}:{a.get('status', 'ok')}" for a in actions)
+            _log(home, "watch", f"triggered agent={agent} remaining={pct} project={project_path} {summary}")
+        except OSError:
+            pass
+    return payload

@@ -1,0 +1,17 @@
+{
+  "name": "agent-brain-failover",
+  "displayName": "Agent Brain Failover",
+  "description": "Opens agent-brain quota failover prompts in the Claude Code side bar.",
+  "publisher": "allen-local",
+  "version": "0.1.0",
+  "license": "UNLICENSED",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "activationEvents": [
+    "onStartupFinished",
+    "onUri"
+  ],
+  "main": "./extension.js",
+  "contributes": {}
+}
