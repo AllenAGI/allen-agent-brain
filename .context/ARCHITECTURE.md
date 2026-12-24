@@ -28,6 +28,7 @@ allen-agent-brain/
 │   ├── context.py            # handoff / decision / lesson 追加与状态解析
 │   ├── projects.py           # 项目级 scope：.context 模板、活跃项目注册表、目录向上解析
 │   ├── quota.py              # quota-guard hook、watch-quota 守护、兜底交接、Claude-only failover、resume prompt
+│   ├── switch.py             # 同/跨 agent 会话切换：上下文长度检测、聊天文字触发解析、handoff/任意 agent 启动
 │   ├── hookcfg.py            # 向 ~/.claude/settings.json / ~/.codex/hooks.json 增减 quota hook；systemd unit
 │   └── cli.py                # argparse 命令分发与人类/JSON 输出
 ├── skills/
@@ -53,6 +54,8 @@ allen-agent-brain/
 | `~/.local/state/agent-brain/active.json` | 最近一次 `quota-guard` hook 记录的活跃 agent/cwd/project/session/updated_at |
 | `~/.local/state/agent-brain/watch.json` | watcher 去重状态 `last_trigger`（同一 session 只触发一次） |
 | `~/.local/state/agent-brain/preinv.json` | Antigravity `PreInvocation` 告警注入去重状态（conversation → 已注入级别） |
+| `~/.local/state/agent-brain/switch.json` | 自动上下文切换去重状态（`auto_switched[agent\|project\|session]`） |
+| `~/.local/state/agent-brain/switch/` | 会话切换的 `prompt-*.md`、`launch-*.sh`、`switch-*.log` |
 | `~/.local/state/agent-brain/{guard,watch}.log`、`failover/claude-*.log` | 警告、自动触发与 failover 子进程日志 |
 | `~/.gemini/config/hooks.json` | Antigravity 全局 hooks（含命名 hook `agent-brain-quota-guard`，由 `brain hooks install --agent antigravity` 管理） |
 | `~/.config/systemd/user/agent-brain-quota-watch.service` | `brain quota-service` 管理的用户服务，运行 `brain watch-quota --loop` |
@@ -94,7 +97,8 @@ bin/brain → brain/cli.py → brain/harnesses.py → brain/skills.py → brain/
 - `harnesses.py` 拥有唯一的 harness 路径表与所有链接操作；不解析 Markdown。
 - `context.py` 只操作某个根目录的 `.context/` 的追加和解析（全局 brain 仓库和项目目录共用同一套函数），不碰链接。
 - `projects.py` 负责项目级 scope：生成项目模板、维护 `~/.config/agent-brain/projects.json`、从目录向上找 `.context/PROJECT_STATE.md`；不直接写 harness 链接。
-- `quota.py` 读取 `ai-capacity --json` 额度数据、实现 `quota-guard` 判定与提示文本、`watch-quota` 状态机、兜底 handoff 和仅允许目标 `claude` 的 failover 子进程；不直接改 harness 配置。
+- `quota.py` 读取 `ai-capacity --json` 额度数据、实现 `quota-guard` 判定与提示文本、`watch-quota` 状态机、兜底 handoff 和仅允许目标 `claude` 的 failover 子进程；`quota-guard` 与 `watch-quota` 在入口处延迟 import `switch.py`，把聊天文字触发、上下文过长切换接到 guard/watcher；不直接改 harness 配置。
+- `switch.py` 负责同/跨 agent 会话切换：解析聊天文字触发（`切换会话`/`切到 codex`/`/switch claude` 等）、从 payload/transcript 提取上下文 token 数、计算阈值与 per-session 去重、追加切换 handoff、构建通用续跑提示、启动同 agent 或任意目标 agent（claude 复用 failover 路由；codex/antigravity/gemini/qwen 走可见 Windows Terminal 交互命令）；不解析额度窗口，不直接改 harness 配置。
 - `hookcfg.py` 只管理 harness hook 配置：`~/.claude/settings.json`、`~/.codex/hooks.json`（`UserPromptSubmit`，保留已有条目、写备份、幂等）和 `~/.gemini/config/hooks.json`（命名 hook `agent-brain-quota-guard` 的 `PreInvocation` 条目）以及 systemd 用户 unit；不解析额度。
 - `cli.py` 只做参数解析、组合调用与渲染；不直接写业务文件。
 
@@ -177,6 +181,16 @@ bin/brain → brain/cli.py → brain/harnesses.py → brain/skills.py → brain/
    - **failover 仅允许 `target == "claude"` 且源 agent != `claude`**：先查 Claude 自身剩余是否 ≥ `min_target_remaining`（默认 5），否则跳过并记录原因；通过后 `build_resume_prompt()` 生成包含全局+项目状态/Next actions 的续跑提示。`failover.mode` 默认 `auto`：按 `active.json` 的 `origin` 路由 —— `origin=vscode` 时先用 `vscode_focus_command`（默认 PowerShell Win32 EnumWindows/SetForegroundWindow 脚本 `focus-*.ps1`）按项目目录名聚焦**原来的 VS Code 窗口**（不调用 `code -r`、不新开窗口；找不到原窗口则 failed 并保留 prompt），再运行 `vscode_uri_command` 派发 `vscode_uri_template`（默认 `vscode://allen-local.agent-brain-failover/open?prompt={prompt}&nonce={nonce}`）；仓库自带 helper 扩展 `contrib/vscode/agent-brain-failover/` 收到 URI 后调用官方 `claude-vscode.sidebar.open({prompt})` 在**右侧 Secondary Side Bar** 新开侧边栏会话并写 `vscode-ready/<nonce>.json`；watcher 等 ready（`vscode_ready_timeout_seconds`，默认 10s）后运行 `vscode_submit_command`（PowerShell 聚焦同一窗口并 SendKeys Ctrl+Enter）自动发送。完整提示写入 `failover/prompt-*.md`，各步 rc 写入日志 `vscode-*.log`；helper 扩展首次安装后已打开的窗口需 Reload Window 一次。`origin=terminal` 时把完整提示写进 `prompt-*.md`，生成 `launch-*.sh`（`cd` 到项目后 `exec <claude command>`），再用 `terminal_command`（默认 `wt.exe -w -1 new-tab wsl.exe -d <distro> -- bash <script>`）弹出一个可见的 Windows Terminal 交互式 Claude 会话，日志写入 `terminal-*.log`。也可显式 `mode=terminal` / `mode=vscode` / `mode=background`；`background` 走 `background_command`（默认 `claude -p --permission-mode acceptEdits {prompt}`）后台运行，stdout/stderr 写入 `failover/claude-*.log`。Claude 自身耗尽只写兜底交接、不启动任何其他 agent；`target != claude` 一律跳过。
 3. **`resume-prompt`**：可单独生成上述续跑提示供人工/其他脚本使用。
 
+### 会话切换（同 agent / 任意 agent / 文字触发 / 自动上下文长度）
+
+- **手动 CLI**：`brain switch [target] [--to AGENT] [--from AGENT] [--project DIR] [--cwd DIR] [--did ... --next ... --blocker ... --focus ...] [--dry-run]`。默认目标为 `active.json` 的当前 agent；目标可为 `claude`、`codex`、`antigravity`、`gemini`、`qwen`。流程：解析来源/项目/工作目录 → 追加 `(switch)` handoff（项目级优先，否则全局）→ `build_switch_prompt` 生成提示（含状态文件、Next actions、最近交接、旧 transcript 路径）→ 启动新会话。`--dry-run` 不写文件不启动。
+- **聊天文字触发**：`quota-guard` 从 hook payload 取 `prompt`（Claude/Codex `UserPromptSubmit` 及支持 prompt 字段的 `PreInvocation`），用 `switch.parse_switch_trigger` 匹配整句触发命令（`切换会话`、`切换会话继续任务`、`切到 <agent>`、`/switch <agent>`、`switch to <agent>` 等；普通句子不触发）。命中后直接调用 `switch_session`，Claude/Codex 输出 `{"decision":"block","reason":"已切换到..."}` block 旧 prompt；Antigravity 输出严格 `injectSteps` 提示。
+- **自动上下文长度**：`quota-guard` 从 payload 或 `transcript_path` 读取最新 usage（Claude JSONL：`input_tokens + cache_creation_input_tokens + cache_read_input_tokens`），写入 `active.json.context_tokens`；`switch.context_threshold` 为 `context_switch_tokens`（>0 时）或 `context_window_tokens * context_switch_percent / 100`；默认 `context_switch_tokens=600,000`（设为 0 时回退 1M × 80% = 800k）。超过阈值时：
+  - `quota-guard`（UserPromptSubmit）按 `agent|project|session` 在 `switch.json` 先占位，切换同 agent 新会话并把当前未处理 prompt 带入续跑提示，再 block 旧 prompt；同一 session 后续 prompt 直接提示已切换并 block；
+  - `watch-quota` 在 transcript 空闲 `auto_context_idle_seconds`（默认 5s）后也触发同 agent 切换（占位/通知一致）；
+  - 启动失败会释放占位；成功占位保留；`switch.auto=false` 或 `switch.enabled=false` 时不做自动上下文切换（手动 CLI/聊天文字仍可用）。
+- **启动路由**：目标 `claude` 复用 `launch_claude_failover`（`origin=vscode` 原 VS Code 窗口右侧栏 helper 自动发送；`origin=terminal` 可见 Windows Terminal 交互 `claude`）；目标其他 agent 走 `switch.commands[target]`（默认 `codex {prompt}`、`agy -i {prompt}`、`gemini -i {prompt}`、`qwen -i {prompt}`）经 `wt.exe` 可见交互终端启动；提示写入 `switch/prompt-*.md`，脚本/日志同目录。
+
 ## Skill 契约（lint）
 
 `docs/SKILL-CONTRACT.md` 为规范；`brain/skills.py:lint_skill` 实现：
@@ -193,6 +207,7 @@ bin/brain → brain/cli.py → brain/harnesses.py → brain/skills.py → brain/
 - 项目级文件需要手动 `brain init`；未初始化的项目仍自动继承全局准则与 skills，但不会自动创建 `.context/`（不会在用户项目里擅自写文件）。
 - 活跃项目注册表是机器本地配置：项目目录移动/删除后需 `brain projects --forget <path>`，否则 `brain status` 会报 project issue。
 - 项目级 `DECISIONS.md` / `LESSONS.md` 与全局各自独立编号（都从 DR-001 / 同日 lesson 开始）；全局与项目级之间没有自动同步/合并。
+- 会话切换（`switch.py`）的自动上下文检测依赖 hook payload/transcript 暴露 token usage（Claude JSONL 已支持；其他 agent 视其 payload/transcript 而定），不支持时可用聊天文字/`brain switch` 手动触发；非 Claude 目标启动在可见 Windows Terminal 交互窗口（不伪装为 VS Code 扩展面板）。
 - 额度自动交接依赖外部额度工具 `ai-capacity --json` 的数据与 Claude Code/Codex 的 `UserPromptSubmit`、Antigravity 的 `PreInvocation` hook；Gemini CLI/Qwen 暂无额度接口未接入预警（`quota-guard` 逻辑支持读取 antigravity 额度，也可手动调用）。Antigravity 已在会话开始时加载的 hook 配置可能不会热更新，安装新 hook 后需要新会话/重启 Antigravity 才会调用。自动接力只允许目标 Claude，默认 `mode=auto`：`origin=vscode` 先聚焦原 VS Code 窗口（按项目目录名匹配标题，不新开窗口），再经 `vscode://allen-local.agent-brain-failover/open?...` → helper 扩展调用 `claude-vscode.sidebar.open({prompt})` 在右侧 Secondary Side Bar 新会话预填，ready 后用 PowerShell 向同一窗口前台发送 Ctrl+Enter 自动提交（依赖 helper 扩展 `allen-local.agent-brain-failover` 已安装且窗口已加载；未 ready 则记录 failed 而不会另开新窗口），`origin=terminal` 用 Windows Terminal 弹可见交互窗口；`origin` 来自 hook 进程的 `/proc` 祖先链；也可显式切 `terminal`/`vscode`/`background`。
 - 依赖各 harness 当前的全局指令与 skills 目录约定；若某工具改了路径，只需改 `harnesses.py` 的 `HARNESSES` 表并重跑 `install`。
 - 符号链接语义：WSL 创建的链接对 Linux 侧 harness 可见；若 harness 在 Windows 侧运行，WSL 路径可能不可见。

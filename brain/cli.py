@@ -9,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import __version__, context, harnesses, hookcfg, paths, projects, quota, skills as skills_mod
+from . import __version__, context, harnesses, hookcfg, paths, projects, quota, skills as skills_mod, switch as switch_mod
 
 
 class BrainError(Exception):
@@ -95,6 +95,18 @@ def build_parser() -> argparse.ArgumentParser:
     rp = sub.add_parser("resume-prompt", help="build the continuation prompt used when failing over to Claude")
     rp.add_argument("--project", nargs="?", const=".", default=None, metavar="DIR")
     rp.add_argument("--from", dest="from_agent", default=None, metavar="AGENT")
+
+    sw = sub.add_parser("switch", help="hand off and open a fresh interactive session for the same or any supported agent")
+    sw.add_argument("target", nargs="?", choices=switch_mod.SWITCH_AGENTS, help="target agent (default: same as source)")
+    sw.add_argument("--to", dest="to_agent", choices=switch_mod.SWITCH_AGENTS, help="target agent (claude, codex, antigravity, gemini, qwen)")
+    sw.add_argument("--from", dest="from_agent", choices=switch_mod.SWITCH_AGENTS, help="source agent (default: active marker)")
+    sw.add_argument("--project", nargs="?", const=".", default=None, metavar="DIR", help="project directory for handoff/context")
+    sw.add_argument("--cwd", default=None, metavar="DIR", help="working directory for the new session")
+    sw.add_argument("--did", default=None, help="custom handoff Did line")
+    sw.add_argument("--next", dest="next_action", default=None, help="custom handoff Next line")
+    sw.add_argument("--blocker", default=None, help="custom handoff Blocker line")
+    sw.add_argument("--focus", default=None, help="update Current focus")
+    sw.add_argument("--dry-run", action="store_true", help="plan without writing handoff or launching")
 
     hk = sub.add_parser("hooks", help="manage quota-guard hooks in harness configs (claude, codex, antigravity)")
     hk.add_argument("action", nargs="?", choices=["status", "install", "uninstall"], default="status")
@@ -898,6 +910,9 @@ def _human_watch_quota(payload: dict) -> None:
             elif kind == "failover":
                 extra = action.get("reason") or action.get("log") or action.get("error") or ""
                 print(f"  failover -> {action.get('target')}: {st} {extra}".rstrip())
+            elif kind == "switch":
+                extra = action.get("log") or action.get("error") or action.get("mode") or ""
+                print(f"  switch -> {action.get('target')}: {st} {extra}".rstrip())
     elif status == "already-triggered":
         print(f"quota watcher: already handled for current {agent} session ({payload.get('project') or '-'})")
     elif status in ("idle", "healthy", "no-quota-data", "error"):
@@ -924,6 +939,44 @@ def cmd_resume_prompt(ns, brain, home, json_mode):
 
 def _human_resume_prompt(payload: dict) -> None:
     print(payload["prompt"])
+
+
+def cmd_switch(ns, brain, home, json_mode):
+    if ns.to_agent and ns.target and ns.to_agent != ns.target:
+        raise BrainError("conflicting target agents; pass only one of positional target or --to")
+    target = ns.to_agent or ns.target
+    return switch_mod.switch_session(
+        home=home,
+        to_agent=target,
+        from_agent=ns.from_agent,
+        cwd=ns.cwd,
+        project_arg=ns.project,
+        reason="manual",
+        did=ns.did,
+        next_action=ns.next_action,
+        blocker=ns.blocker,
+        focus=ns.focus,
+        dry_run=bool(ns.dry_run),
+    )
+
+
+def _human_switch(payload: dict) -> None:
+    status = payload.get("status")
+    src = payload.get("from") or "?"
+    target = payload.get("target") or "?"
+    print(f"switch ({status}): {src} -> {target}  project={payload.get('project') or '(global)'}  cwd={payload.get('cwd')}")
+    handoff = payload.get("handoff") or {}
+    if handoff.get("path"):
+        print(f"  handoff [{handoff.get('scope', 'global')}]: {handoff.get('path')}")
+    launch = payload.get("launch") or {}
+    if launch:
+        extra = launch.get("log") or launch.get("error") or ""
+        print(f"  launch [{launch.get('status', '?')}/{launch.get('mode', '?')}]: {extra}".rstrip())
+        for key in ("prompt_file", "script", "uri"):
+            if launch.get(key):
+                print(f"    {key}: {launch[key]}")
+    if payload.get("error"):
+        print(f"  error: {payload['error']}")
 
 
 def cmd_hooks(ns, brain, home, json_mode):
@@ -990,6 +1043,7 @@ HANDLERS = {
     "quota-guard": cmd_quota_guard,
     "watch-quota": cmd_watch_quota,
     "resume-prompt": cmd_resume_prompt,
+    "switch": cmd_switch,
     "hooks": cmd_hooks,
     "quota-service": cmd_quota_service,
 }
@@ -1014,6 +1068,7 @@ HUMAN = {
     "quota-guard": _human_quota_guard,
     "watch-quota": _human_watch_quota,
     "resume-prompt": _human_resume_prompt,
+    "switch": _human_switch,
     "hooks": _human_hooks,
     "quota-service": _human_quota_service,
 }

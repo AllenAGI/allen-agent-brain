@@ -54,6 +54,28 @@ DEFAULT_QUOTA = {
 }
 
 
+DEFAULT_SWITCH = {
+    "enabled": True,
+    "auto": True,
+    "context_window_tokens": 1000000,
+    "context_switch_percent": 80,
+    "context_switch_tokens": 600000,
+    "auto_context_idle_seconds": 5,
+    "commands": {
+        "claude": ["claude", "{prompt}"],
+        "codex": ["codex", "{prompt}"],
+        "antigravity": ["agy", "-i", "{prompt}"],
+        "gemini": ["gemini", "-i", "{prompt}"],
+        "qwen": ["qwen", "-i", "{prompt}"],
+    },
+    "terminal_command": [
+        "wt.exe", "-w", "-1", "new-tab",
+        "wsl.exe", "-d", "{distro}", "--", "bash", "{script}",
+    ],
+}
+
+
+
 # --------------------------------------------------------------------------- config
 
 
@@ -73,7 +95,11 @@ def config_file(home: Path | None = None) -> Path:
 
 def load_config(home: Path | None = None) -> dict:
     home = home or paths.user_home()
-    cfg = {"schema": 1, "quota": copy.deepcopy(DEFAULT_QUOTA)}
+    cfg = {
+        "schema": 1,
+        "quota": copy.deepcopy(DEFAULT_QUOTA),
+        "switch": copy.deepcopy(DEFAULT_SWITCH),
+    }
     path = config_file(home)
     if path.exists():
         try:
@@ -407,6 +433,20 @@ def build_warning_message(agent: str, remaining: float, level: str, warn: float,
     )
 
 
+def _switch_hook_output(event: str, message: str, block: bool = False) -> dict:
+    if event == "PreInvocation":
+        steps = [{"systemMessage": {"systemMessage": message}}] if message else []
+        return {"injectSteps": steps, "terminationBehavior": ""}
+    if block and event == "UserPromptSubmit":
+        return {"decision": "block", "reason": message}
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": event,
+            "additionalContext": message,
+        }
+    }
+
+
 def guard(
     agent: str,
     home: Path | None = None,
@@ -437,6 +477,22 @@ def guard(
     transcript = payload.get("transcript_path") or payload.get("transcriptPath")
     ts = time.time() if now is None else now
     origin = detect_origin()
+
+    # Lazy import avoids a quota <-> switch import cycle.
+    try:
+        from . import switch as switch_mod
+    except Exception:  # pragma: no cover - defensive
+        switch_mod = None  # type: ignore[assignment]
+
+    context_tokens = None
+    if switch_mod is not None:
+        try:
+            context_tokens = switch_mod.context_tokens_from_payload(payload)
+            if context_tokens is None and transcript:
+                context_tokens = switch_mod.context_tokens_from_transcript(transcript)
+        except Exception:
+            context_tokens = None
+
     marker = {
         "agent": agent,
         "event": event,
@@ -448,6 +504,8 @@ def guard(
         "updated_at": ts,
         "updated_at_iso": _iso(ts),
     }
+    if context_tokens is not None:
+        marker["context_tokens"] = context_tokens
     if not dry_run:
         try:
             write_active(home, marker)
@@ -463,12 +521,131 @@ def guard(
         "level": "unknown",
         "hook_output": None,
         "origin": origin,
+        "context_tokens": context_tokens,
     }
     try:
         cfg = load_config(home)
     except (OSError, ValueError) as exc:
         result["quota_error"] = f"config error: {exc}"
         return result
+
+    # Text-triggered or automatic-context session/agent switching happens before quota checks.
+    if switch_mod is not None:
+        switch_cfg = cfg.get("switch") or DEFAULT_SWITCH
+        prompt_text = switch_mod.prompt_text_from_payload(payload)
+        trigger = switch_mod.parse_switch_trigger(prompt_text) if prompt_text else None
+        if trigger is not None:
+            target = trigger.get("target") or agent
+            try:
+                switch_res = switch_mod.switch_session(
+                    home=home,
+                    to_agent=target,
+                    from_agent=agent,
+                    cwd=cwd_path,
+                    project_root=project_root,
+                    marker=marker,
+                    reason="chat_text",
+                    dry_run=dry_run,
+                    config=cfg,
+                )
+            except Exception as exc:
+                switch_res = {"ok": False, "status": "failed", "error": str(exc), "target": target}
+            result["switch"] = switch_res
+            result["level"] = "switch"
+            if switch_res.get("ok") and switch_res.get("status") in ("switched", "dry-run"):
+                msg = (
+                    f"已切换到新的 {switch_res.get('target_label') or target} 会话"
+                    f"（{agent} → {switch_res.get('target') or target}，{switch_res.get('status')}）。"
+                )
+                if dry_run:
+                    msg = f"将切换会话：{agent} → {switch_res.get('target') or target}（dry-run）。"
+                    result["hook_output"] = _switch_hook_output(event, msg, block=False)
+                else:
+                    result["hook_output"] = _switch_hook_output(event, msg, block=True)
+                    if not dry_run:
+                        try:
+                            _log(home, "switch", f"chat_text {agent}->{switch_res.get('target')} status={switch_res.get('status')} project={marker['project']}")
+                        except OSError:
+                            pass
+            else:
+                err = switch_res.get("error") or "切换失败"
+                msg = f"⚠ 会话切换失败（{agent} → {target}）：{err}。当前会话继续，可手动运行 brain switch。"
+                result["hook_output"] = _switch_hook_output(event, msg, block=False)
+            return result
+
+        if switch_cfg.get("enabled", True) and switch_cfg.get("auto", True) and context_tokens is not None:
+            threshold = switch_mod.context_threshold(switch_cfg)
+            result["context_threshold"] = threshold
+            if threshold > 0 and context_tokens >= threshold:
+                session_src = marker.get("session_id") or marker.get("transcript_path") or marker.get("cwd") or "-"
+                key = f"{agent}|{marker.get('project') or ''}|{session_src}"
+                detail = {
+                    "agent": agent,
+                    "project": marker.get("project"),
+                    "session_id": marker.get("session_id"),
+                    "context_tokens": context_tokens,
+                    "threshold": threshold,
+                    "at": _iso(ts),
+                }
+                info = switch_mod.auto_switch_info(home, key)
+                claimed = switch_mod.auto_switch_claim(home, key, detail, dry_run=dry_run)
+                if claimed:
+                    try:
+                        switch_res = switch_mod.switch_session(
+                            home=home,
+                            to_agent=agent,
+                            from_agent=agent,
+                            cwd=cwd_path,
+                            project_root=project_root,
+                            marker=marker,
+                            reason="auto_context",
+                            user_prompt=prompt_text or None,
+                            dry_run=dry_run,
+                            config=cfg,
+                            context_tokens=context_tokens,
+                            threshold=threshold,
+                        )
+                    except Exception as exc:
+                        switch_res = {"ok": False, "status": "failed", "error": str(exc), "target": agent}
+                    result["switch"] = switch_res
+                    if switch_res.get("ok") and switch_res.get("status") in ("switched", "dry-run"):
+                        result["level"] = "auto_switch"
+                        msg = (
+                            f"旧会话上下文约 {context_tokens} tokens，达到阈值 {threshold:.0f}；"
+                            f"已自动切换到新的 {agent} 会话继续任务。"
+                        )
+                        if dry_run:
+                            msg = f"将因上下文过长自动切换：{agent}（{context_tokens} tokens ≥ {threshold:.0f}，dry-run）。"
+                            result["hook_output"] = _switch_hook_output(event, msg, block=False)
+                        else:
+                            result["hook_output"] = _switch_hook_output(event, msg, block=True)
+                            try:
+                                _log(home, "switch", f"auto_context {agent} tokens={context_tokens} threshold={threshold:.0f} project={marker['project']} status={switch_res.get('status')}")
+                            except OSError:
+                                pass
+                        return result
+                    if not dry_run:
+                        switch_mod.auto_switch_release(home, key)
+                    err = switch_res.get("error") or "切换失败"
+                    result["switch_error"] = err
+                    try:
+                        _log(home, "switch", f"auto_context failed {agent} tokens={context_tokens} err={err}")
+                    except OSError:
+                        pass
+                else:
+                    result["level"] = "auto_switch_duplicate"
+                    result["switch"] = info
+                    if info:
+                        msg = (
+                            f"本会话上下文约 {info.get('context_tokens', context_tokens)} tokens，"
+                            "已超过阈值并自动切换到新会话；请在新会话继续，不要继续使用旧会话。"
+                        )
+                        if event == "SessionStart":
+                            result["hook_output"] = _switch_hook_output(event, msg, block=False)
+                        else:
+                            result["hook_output"] = _switch_hook_output(event, msg, block=True)
+                    return result
+
     qcfg = cfg.get("quota", {})
     remaining, error = query_remaining(agent, cfg, home)
     if error:
@@ -976,6 +1153,111 @@ def watch_once(home: Path | None = None, dry_run: bool = False, now: float | Non
         payload["status"] = "idle"
         payload["reason"] = "active marker has no agent"
         return payload
+    proj_root = (
+        Path(project_path)
+        if project_path and (Path(project_path) / ".context" / "PROJECT_STATE.md").is_file()
+        else None
+    )
+    session_src = marker.get("session_id") or marker.get("transcript_path") or marker.get("cwd") or "-"
+    key = f"{agent}|{project_path or ''}|{session_src}"
+
+    # Context-length auto switch (same agent, new session), independent of quota data.
+    switch_cfg = cfg.get("switch") or DEFAULT_SWITCH
+    if switch_cfg.get("enabled", True) and switch_cfg.get("auto", True):
+        from . import switch as switch_mod
+
+        context_tokens = switch_mod.context_tokens_for_marker(marker)
+        if context_tokens is not None:
+            threshold = switch_mod.context_threshold(switch_cfg)
+            payload["context_tokens"] = context_tokens
+            payload["context_threshold"] = threshold
+            if threshold > 0 and context_tokens >= threshold:
+                idle_need = float(switch_cfg.get("auto_context_idle_seconds", DEFAULT_SWITCH["auto_context_idle_seconds"]))
+                transcript_age = switch_mod.transcript_age_seconds(marker)
+                if transcript_age is not None and idle_need > 0 and transcript_age < idle_need:
+                    payload["context_idle_wait_seconds"] = round(idle_need - transcript_age, 1)
+                else:
+                    detail = {
+                        "agent": agent,
+                        "project": project_path,
+                        "session_id": marker.get("session_id"),
+                        "context_tokens": context_tokens,
+                        "threshold": threshold,
+                        "at": _iso(ts),
+                    }
+                    info = switch_mod.auto_switch_info(home, key)
+                    if info is not None:
+                        payload["status"] = "already-switched"
+                        payload["reason"] = "context auto-switch already handled for this session"
+                        payload["switch"] = info
+                        return payload
+                    if switch_mod.auto_switch_claim(home, key, detail, dry_run=dry_run):
+                        if dry_run:
+                            payload["status"] = "triggered"
+                            payload["trigger_reason"] = "context"
+                            payload["actions"] = [{
+                                "type": "switch",
+                                "status": "dry-run",
+                                "from": agent,
+                                "target": agent,
+                                "reason": "auto_context",
+                                "context_tokens": context_tokens,
+                                "threshold": threshold,
+                                "project": str(proj_root) if proj_root is not None else None,
+                                "cwd": str(proj_root or Path(marker.get("cwd") or home)),
+                                "origin": str(marker.get("origin") or "terminal"),
+                            }]
+                            return payload
+                        try:
+                            sw = switch_mod.switch_session(
+                                home=home,
+                                to_agent=agent,
+                                from_agent=agent,
+                                cwd=marker.get("cwd"),
+                                project_root=proj_root,
+                                marker=marker,
+                                reason="auto_context",
+                                config=cfg,
+                                context_tokens=context_tokens,
+                                threshold=threshold,
+                            )
+                        except Exception as exc:
+                            sw = {"ok": False, "status": "failed", "error": str(exc), "target": agent}
+                        if not sw.get("ok"):
+                            switch_mod.auto_switch_release(home, key)
+                        action = {
+                            "type": "switch",
+                            "status": sw.get("status"),
+                            "from": agent,
+                            "target": agent,
+                            "reason": "auto_context",
+                            "context_tokens": context_tokens,
+                            "threshold": threshold,
+                        }
+                        if sw.get("handoff"):
+                            action["handoff"] = sw["handoff"]
+                        launch = sw.get("launch") or {}
+                        for field in ("mode", "pid", "log", "script", "prompt_file", "uri", "submitted", "error"):
+                            if launch.get(field) is not None:
+                                action[field] = launch[field]
+                        payload["actions"] = [action]
+                        payload["status"] = "triggered"
+                        payload["trigger_reason"] = "context"
+                        payload["switch"] = {
+                            "from": sw.get("from"),
+                            "target": sw.get("target"),
+                            "status": sw.get("status"),
+                            "prompt_chars": sw.get("prompt_chars"),
+                        }
+                        if sw.get("status") != "switched":
+                            payload["ok"] = False
+                            if sw.get("error"):
+                                payload["error"] = sw["error"]
+                        try:
+                            _log(home, "watch", f"context switch agent={agent} tokens={context_tokens} threshold={threshold:.0f} status={sw.get('status')} project={project_path}")
+                        except OSError:
+                            pass
+                        return payload
     remaining, error = query_remaining(agent, cfg, home, force=True)
     if error:
         payload["status"] = "error"
@@ -987,13 +1269,6 @@ def watch_once(home: Path | None = None, dry_run: bool = False, now: float | Non
     payload["remaining"] = remaining
     exhausted_below = float(qcfg.get("exhausted_below", DEFAULT_QUOTA["exhausted_below"]))
     warn_below = float(qcfg.get("warn_below", DEFAULT_QUOTA["warn_below"]))
-    proj_root = (
-        Path(project_path)
-        if project_path and (Path(project_path) / ".context" / "PROJECT_STATE.md").is_file()
-        else None
-    )
-    session_src = marker.get("session_id") or marker.get("transcript_path") or marker.get("cwd") or "-"
-    key = f"{agent}|{project_path or ''}|{session_src}"
     state = _read_watch_state(home)
     if remaining > exhausted_below:
         payload["status"] = "healthy"

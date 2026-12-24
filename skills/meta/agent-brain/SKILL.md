@@ -9,7 +9,7 @@ The shared brain lives at `~/.agents/brain/` (symlink to the `allen-agent-brain`
 
 ## Activation Contract
 
-- **Use when:** starting or closing any agent session on this machine; reading the shared handoff state; recording a decision or a lesson; initializing or using a project-local brain (`brain init`, `--project`, `--scope project`); responding to a quota warning or the automatic handoff watcher; adding, registering, linting or distributing a skill; checking why one harness sees a different skill set than another.
+- **Use when:** starting or closing any agent session on this machine; reading the shared handoff state; recording a decision or a lesson; initializing or using a project-local brain (`brain init`, `--project`, `--scope project`); responding to a quota warning or the automatic handoff watcher; switching to a fresh session of the same or another agent when context is long or the user asks to switch (`brain switch`, chat triggers like `切换会话` / `切到 codex`, automatic context threshold); adding, registering, linting or distributing a skill; checking why one harness sees a different skill set than another.
 - **Not for:** project-specific coding rules (those live in that project's own `AGENTS.md` / `.context/`); editing a project's code; writing the content of a normal skill (load that skill instead).
 
 ## Hard Rules
@@ -34,6 +34,8 @@ The shared brain lives at `~/.agents/brain/` (symlink to the `allen-agent-brain`
 | A quota notice was injected (`额度进度提示` / `额度即将耗尽`) | It is informational, not a stop signal: keep working on the current task until quota is actually exhausted; the watcher then writes the fallback handoff and fails over only to Claude |
 | Quota is exhausted and the watcher wrote an `(auto)` handoff | Read `PROJECT_STATE.md` Next actions and continue; automatic failover exists only to Claude and matches the source environment (original VS Code window's Claude Code Secondary Side Bar with auto-sent prompt for origin=vscode, Windows Terminal window for origin=terminal); never from Claude to another agent |
 | Need to inspect or build the Claude continuation prompt | `brain resume-prompt --project . --from <agent>`; hooks status: `brain hooks status` |
+| Context is too long, or the user types `切换会话` / `切到 <agent>` / asks to switch agent | Let the hook handle chat text (it writes handoff, opens the new interactive session, blocks the old prompt); for manual CLI use `brain switch [--to claude\|codex\|antigravity\|gemini\|qwen] [--project .] [--dry-run]`. Auto context threshold and chat triggers live in `brain/switch.py`; logs in `~/.local/state/agent-brain/switch/`, state in `switch.json` |
+| User wants a new session of any agent but quota is not exhausted | `brain switch --to <agent>` writes `(switch)` handoff and launches; do not wait for quota exhaustion and do not change the quota failover target restriction |
 | `brain sync` reports a collision | Leave the native file/dir untouched and tell the user which name collides |
 | Existing skill lives in another repo or harness dir | `brain register <name> <path>` then `brain sync`; do not move or copy it |
 | `brain lint` fails on a skill | Fix the reported frontmatter/section/placeholder issue, then re-run with `--contract --strict` |
@@ -45,7 +47,7 @@ The shared brain lives at `~/.agents/brain/` (symlink to the `allen-agent-brain`
 ## Execution Steps
 
 1. Read the cascade in order: `~/.agents/brain/AGENTS.md` → global `.context/PROJECT_STATE.md` → `.context/ARCHITECTURE.md` → `.context/DECISIONS.md` → `.context/LESSONS.md`. If the current project has its own `.context/PROJECT_STATE.md`, read the project `AGENTS.md` and project `.context/` files after the global ones (including `.context/PLAN.md` when present; check off completed plan items and keep it current).
-2. Check health: `brain status` (add `--json` when parsing programmatically). Install or repair if needed: `brain install --dry-run`, then `brain install`. If a quota notice is present, treat it as informational: keep working until quota is actually exhausted; the watcher handles fallback handoff and Claude-only failover.
+2. Check health: `brain status` (add `--json` when parsing programmatically). Install or repair if needed: `brain install --dry-run`, then `brain install`. If a quota notice is present, treat it as informational: keep working until quota is actually exhausted; the watcher handles fallback handoff and Claude-only failover. If context is excessive or a switch command arrives, let the switch hook handle it (or run `brain switch`); the new session reads the latest `PROJECT_STATE.md` handoff.
 3. Do the work under the contract; when appending shared knowledge:
    - Decision: `brain decision "<title>" --context "..." --decision "..." --tradeoffs "..."` (add `--scope project` for project-only decisions)
    - Lesson: `brain lesson "<title>" --mistake "..." --rule "..." --context "..."` (add `--scope project` for project-only lessons)

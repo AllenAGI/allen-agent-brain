@@ -91,3 +91,17 @@ Entry format:
 **Context:** 项目维护者截图指出原实现 vscode://anthropic.claude-code/open?prompt= 打开的是编辑器标签页(1)且只预填不发送，要求只在右侧 Claude Code 侧边栏(2)打开并自动发送；随后补充必须在原 VS Code 窗口打开、不要新开窗口。Claude Code 扩展内部 vGe 在有 prompt 时强制 pin-to-panel；公共命令 claude-vscode.sidebar.open({prompt}) 可只在 Secondary Side Bar 预填，但没有公开的自动发送命令。
 **Decision:** 新增仓库内 helper 扩展 contrib/vscode/agent-brain-failover（ID allen-local.agent-brain-failover）：接收 vscode://allen-local.agent-brain-failover/open?prompt=...&nonce=...，调用 claude-vscode.sidebar.open({prompt}) 在右侧 Secondary Side Bar 新开 Claude 会话、聚焦输入并写 ~/.local/state/agent-brain/vscode-ready/<nonce>.json。brain/quota.py 的 _launch_vscode 不再调用 code -r：先写并运行 focus-*.ps1（Win32 EnumWindows + SetForegroundWindow 按项目目录名标题聚焦原 VS Code 窗口；找不到/无法聚焦则 failed，不打开新窗口），再派发 helper URI；等 ready 后运行 submit-*.ps1（聚焦同一窗口并 WScript.Shell SendKeys Ctrl+Enter）自动发送。新增配置 vscode_focus_command / vscode_uri_template / vscode_ready_timeout_seconds / vscode_submit_command；移除 vscode_open_command。已用 VSIX 安装 helper，并在原窗口实测右侧栏预填、焦点、Ctrl+Enter 自动发送（io_message 日志与截图）。DR-010 的编辑器面板+人工 review 做法被本决策取代。
 **Trade-offs accepted:** 已打开的 VS Code 窗口需 Reload Window 一次才加载 helper；依赖官方 claude-vscode.sidebar.open 命令、Windows PowerShell、Win32 SetForegroundWindow 与 SendKeys；窗口匹配按项目目录名标题，多个同名窗口只会匹配第一个；自动发送会抢占前台焦点并可能向错误窗口送键（submit 脚本会校验前台窗口标题后才发送）。
+
+## DR-012 — 新增会话切换：上下文过长自动/聊天文字/CLI，默认同 agent 且支持任意目标 agent (2026-12-24)
+
+**Status:** Accepted
+**Context:** 项目维护者 提出会话上下文太长时希望能在同 agent 下切换新会话继续任务，后续明确要求同时支持两种触发（聊天文字 + 自动上下文阈值）、终端 CLI 文本命令、新会话保留交互输入、默认同 agent 并可指定其他且支持任意受支持 agent。原有机制只有额度耗尽 failover 到 Claude，没有上下文/手动切换。
+**Decision:** 新增 brain/switch.py 与 CLI brain switch [target] [--to/--from/--project/--cwd/--did/--next/--blocker/--focus/--dry-run]；quota.DEFAULT_SWITCH 配置 enabled/auto、context_window_tokens=1,000,000、context_switch_percent=80、context_switch_tokens、auto_context_idle_seconds=5、各 agent 命令和 terminal_command。目标 agent 支持 claude/codex/antigravity/gemini/qwen，默认同源 agent。聊天文字触发：quota-guard 从 UserPromptSubmit/PreInvocation prompt 匹配整句命令（切换会话、切换会话继续任务、切到/切换到 <agent>、/switch、switch to 等，支持别名），直接写交接并启动新会话；Claude/Codex 输出 decision=block 阻止旧 prompt，Antigravity 输出严格 injectSteps。自动上下文：quota-guard 从 payload/transcript 提取 token usage 写入 active.json.context_tokens；超过阈值时在 hook 内切换同 agent 新会话、把当前未处理用户请求带入新提示并 block 旧会话，同一 session 用 switch.json 去重；watch-quota 在 transcript 空闲后也触发同 agent 切换作为兜底。目标 claude 复用 failover 路由（原 VS Code 窗口右侧栏 helper 自动发送或可见终端），其他目标用 Windows Terminal 交互 CLI（codex/agy -i/gemini -i/qwen -i）。新增 7 类测试，55 项全过；README/ARCHITECTURE/SKILL/AGENTS 同步。
+**Trade-offs accepted:** 自动上下文检测依赖 payload/transcript 暴露 token usage（Claude JSONL 支持充分，其他 agent 视其 hook/transcript 而定）；默认阈值 800k 按 1M 窗口设定，不同模型需调整配置；非 Claude 目标在可见 Windows Terminal 启动而非 VS Code 原窗口；Antigravity PreInvocation 无 block 语义，只注入提示；切换自动 handoff 无法替代 agent 自写的完整总结，但新提示引用旧 transcript 路径与最近交接；未安装的 agent CLI 会在启动前返回失败；新 watcher 代码需重启 systemd 服务加载。
+
+## DR-013 — 默认会话切换上下文阈值改为 600,000 tokens (2026-12-24)
+
+**Status:** Accepted
+**Context:** 项目维护者 要求把会话切换的上下文阈值从默认 800,000（1,000,000 × 80%）改为 600,000 tokens。
+**Decision:** quota.DEFAULT_SWITCH 的 context_switch_tokens 默认值改为 600000：context_threshold 优先使用正数 context_switch_tokens=600000；若手动设为 0 才回退到 context_window_tokens × context_switch_percent / 100（默认 1,000,000 × 80% = 800,000）。同步更新 README/ARCHITECTURE/测试阈值断言；watcher 服务已重启加载。DR-012 其余设计不变。
+**Trade-offs accepted:** 当前默认模型按 1M 窗口调低到 60%；其他模型/更小窗口仍需在 config switch 中自行调整；阈值降低会更早触发自动切换，可能更快换到新会话但更早丢失旧会话上下文（新提示会引用旧 transcript 路径与最近交接）。

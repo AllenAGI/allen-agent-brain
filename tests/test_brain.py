@@ -17,7 +17,7 @@ REPO = Path(__file__).resolve().parent.parent
 BRAIN_BIN = REPO / "bin" / "brain"
 sys.path.insert(0, str(REPO))
 
-from brain import context, harnesses, quota, skills  # noqa: E402
+from brain import context, harnesses, quota, skills, switch as switch_mod  # noqa: E402
 
 
 def _run(args, home, brain_repo=None, cwd=None, stdin=None):
@@ -486,7 +486,7 @@ class TestContextCommands(BrainTestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         state = _json(p)
         self.assertTrue(state["ok"])
-        self.assertEqual(state["last_updated"], "2026-12-23")
+        self.assertRegex(state["last_updated"], r"^\d{4}-\d{2}-\d{2}$")
         self.assertGreaterEqual(len(state["decisions"]), 4)
         self.assertGreaterEqual(len(state["lessons"]), 1)
         initial_decisions = len(state["decisions"])
@@ -908,12 +908,17 @@ class TestQuota(BrainTestCase):
                 "background_command": failover_cmd or ["true"],
             },
         }
+        sw = None
         for key, value in overrides.items():
             if key == "failover" and isinstance(value, dict):
                 q["failover"].update(value)
+            elif key == "switch":
+                sw = value
             else:
                 q[key] = value
         cfg = {"schema": 1, "quota": q}
+        if sw is not None:
+            cfg["switch"] = sw
         p = self.home / ".config" / "agent-brain" / "config.json"
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1594,6 +1599,386 @@ class TestQuota(BrainTestCase):
         self.assertIn("watch-quota --loop", svc["content"])
         self.assertFalse(Path(svc["unit"]).exists())
 
+
+    def make_switch_fakes(self, name="switch"):
+        agent_record = self.tmp / f"{name}-agent.jsonl"
+        fake_agent = self.tmp / f"{name}-agent.py"
+        fake_agent.write_text(
+            "import json, os, pathlib, sys\n"
+            "with pathlib.Path(sys.argv[1]).open('a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps({'argv': sys.argv[2:], 'cwd': os.getcwd()}) + '\\n')\n",
+            encoding="utf-8",
+        )
+        term_record = self.tmp / f"{name}-term.jsonl"
+        fake_term = self.tmp / f"{name}-term.py"
+        fake_term.write_text(
+            "import json, pathlib, subprocess, sys\n"
+            "record = pathlib.Path(sys.argv[1]); script = sys.argv[2]\n"
+            "with record.open('a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps({'script': script}) + '\\n')\n"
+            "result = subprocess.run(['/bin/sh', script], capture_output=True, text=True)\n"
+            "pathlib.Path(str(record) + '.result').write_text(json.dumps({'rc': result.returncode, 'stderr': result.stderr}))\n",
+            encoding="utf-8",
+        )
+        return fake_agent, agent_record, fake_term, term_record
+
+    def test_switch_trigger_parser_and_context_threshold(self):
+        self.assertEqual(switch_mod.parse_switch_trigger("切换会话"), {"target": None, "trigger": "切换会话"})
+        self.assertEqual(switch_mod.parse_switch_trigger("切换会话继续任务"), {"target": None, "trigger": "切换会话继续任务"})
+        self.assertEqual(switch_mod.parse_switch_trigger("切到 codex")["target"], "codex")
+        self.assertEqual(switch_mod.parse_switch_trigger("切换到Gemini")["target"], "gemini")
+        self.assertEqual(switch_mod.parse_switch_trigger("/switch to antigravity")["target"], "antigravity")
+        self.assertEqual(switch_mod.parse_switch_trigger("switch 会话到 qwen code")["target"], "qwen")
+        self.assertEqual(switch_mod.parse_switch_trigger("切换到克劳德")["target"], "claude")
+        for text in ("帮我看看切换会话的逻辑", "switch the feature flag", "", None):
+            self.assertIsNone(switch_mod.parse_switch_trigger(text))
+        self.assertEqual(switch_mod.context_threshold({}), 600000.0)
+        self.assertEqual(switch_mod.context_threshold({"context_switch_tokens": 1234}), 1234.0)
+        self.assertEqual(switch_mod.context_threshold({"context_window_tokens": 200000, "context_switch_percent": 75}), 150000.0)
+        transcript = self.tmp / "context-transcript.jsonl"
+        transcript.write_text(
+            "{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":5,\"cache_read_input_tokens\":85}}}\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(switch_mod.context_tokens_from_transcript(transcript), 100)
+
+    def test_cli_switch_same_agent_and_any_target(self):
+        brain = self.make_brain()
+        proj = self.init_project(brain, "switch-proj")
+        # same agent default (source codex) -> interactive codex terminal
+        fake_agent, agent_record, fake_term, term_record = self.make_switch_fakes("same")
+        cmd = ["python3", str(fake_agent), str(agent_record), "{prompt}"]
+        self.write_config(
+            self.write_fixture({"codex": [{"active": True, "five_hour": {"remaining_percent": 50}}]}),
+            switch={
+                "auto": False,
+                "commands": {"codex": cmd},
+                "terminal_command": ["python3", str(fake_term), str(term_record), "{script}"],
+            },
+        )
+        self.assertEqual(self.guard("codex", cwd=proj, session="sw-same").returncode, 0)
+        p = _run(["switch", "--project", str(proj), "--did", "把当前工作交接给新会话", "--next", "继续完成 switch", "--json"], self.home, brain)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        data = _json(p)
+        self.assertTrue(data["ok"], data)
+        self.assertEqual(data["from"], "codex")
+        self.assertEqual(data["target"], "codex")
+        self.assertEqual(data["status"], "switched")
+        self.assertEqual(data["launch"]["mode"], "terminal")
+        self.assertEqual(data["launch"]["target"], "codex")
+        self.assertIn("把当前工作交接给新会话", (proj / ".context" / "PROJECT_STATE.md").read_text(encoding="utf-8"))
+        self.assertIn("继续完成 switch", (proj / ".context" / "PROJECT_STATE.md").read_text(encoding="utf-8"))
+        self.assertTrue(_wait_for(agent_record.exists))
+        self.assertTrue(_wait_for(Path(str(term_record) + ".result").exists))
+        rec = json.loads(agent_record.read_text(encoding="utf-8").splitlines()[0])
+        self.assertEqual(rec["cwd"], str(proj.resolve()))
+        self.assertIn(str(data["launch"]["prompt_file"]), rec["argv"][0])
+        prompt_text = Path(data["launch"]["prompt_file"]).read_text(encoding="utf-8")
+        self.assertIn("Codex 会话", prompt_text)
+        self.assertIn("继续完成 switch", prompt_text)
+        self.assertIn("AGENTS.md", prompt_text)
+
+        # any target via CLI: antigravity, gemini, qwen and claude
+        fake_claude, claude_record = self.make_failover_fake()
+        switch_cmd = ["python3", str(fake_agent), str(agent_record), "{prompt}"]
+        for target in ("antigravity", "gemini", "qwen", "claude"):
+            term_rec2 = self.tmp / f"target-{target}-term.jsonl"
+            self.write_config(
+                self.write_fixture({
+                    "codex": [{"active": True, "five_hour": {"remaining_percent": 50}}],
+                    "claude": {"five_hour": {"remaining_percent": 80}},
+                }),
+                failover_cmd=fake_claude,
+                failover={"mode": "background", "background_command": fake_claude},
+                switch={
+                    "auto": False,
+                    "commands": {"codex": switch_cmd, "antigravity": switch_cmd, "gemini": switch_cmd, "qwen": switch_cmd},
+                    "terminal_command": ["python3", str(fake_term), str(term_rec2), "{script}"],
+                },
+            )
+            before = len(agent_record.read_text(encoding="utf-8").splitlines()) if agent_record.exists() else 0
+            p = _run(["switch", target, "--from", "codex", "--project", str(proj), "--json"], self.home, brain)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            data = _json(p)
+            self.assertEqual(data["target"], target)
+            self.assertEqual(data["status"], "switched", data)
+            if target == "claude":
+                self.assertTrue(_wait_for(claude_record.exists))
+                c_rec = json.loads(claude_record.read_text(encoding="utf-8").splitlines()[-1])
+                self.assertIn("Claude Code 会话", c_rec["prompt"])
+            else:
+                self.assertTrue(_wait_for(lambda: len(agent_record.read_text(encoding="utf-8").splitlines()) > before))
+                self.assertEqual(data["launch"]["mode"], "terminal")
+                a_rec = json.loads(agent_record.read_text(encoding="utf-8").splitlines()[-1])
+                self.assertIn(str(data["launch"]["prompt_file"]), a_rec["argv"][0])
+            state_text = (proj / ".context" / "PROJECT_STATE.md").read_text(encoding="utf-8")
+            self.assertIn(f"(switch) 会话切换：codex → {target}", state_text)
+
+    def test_cli_switch_dry_run_changes_nothing(self):
+        brain = self.make_brain()
+        proj = self.init_project(brain, "switch-dry")
+        fake_agent, agent_record, fake_term, term_record = self.make_switch_fakes("dry")
+        cmd = ["python3", str(fake_agent), str(agent_record), "{prompt}"]
+        self.write_config(
+            self.write_fixture({"claude": {"five_hour": {"remaining_percent": 80}}}),
+            switch={
+                "auto": False,
+                "commands": {"codex": cmd},
+                "terminal_command": ["python3", str(fake_term), str(term_record), "{script}"],
+            },
+        )
+        self.assertEqual(self.guard("claude", cwd=proj, session="dry-1").returncode, 0)
+        state_before = (proj / ".context" / "PROJECT_STATE.md").read_text(encoding="utf-8")
+        p = _run(["switch", "codex", "--project", str(proj), "--dry-run", "--json"], self.home, brain)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        data = _json(p)
+        self.assertEqual(data["status"], "dry-run")
+        self.assertIn("Codex 会话", data["prompt"])
+        self.assertIsNone(data["handoff"])
+        self.assertEqual((proj / ".context" / "PROJECT_STATE.md").read_text(encoding="utf-8"), state_before)
+        self.assertFalse(agent_record.exists())
+        self.assertFalse(term_record.exists())
+
+    def test_guard_chat_text_switches_any_agent_and_blocks_prompt(self):
+        brain = self.make_brain()
+        proj = self.init_project(brain, "chat-switch")
+        fake_agent, agent_record, fake_term, term_record = self.make_switch_fakes("chat")
+        cmd = ["python3", str(fake_agent), str(agent_record), "{prompt}"]
+        self.write_config(
+            self.write_fixture({"claude": {"five_hour": {"remaining_percent": 80}}}),
+            switch={
+                "auto": False,
+                "commands": {"codex": cmd, "gemini": cmd, "antigravity": cmd, "qwen": cmd},
+                "terminal_command": ["python3", str(fake_term), str(term_record), "{script}"],
+            },
+        )
+        payload = json.dumps({
+            "hook_event_name": "UserPromptSubmit",
+            "cwd": str(proj),
+            "session_id": "chat-1",
+            "prompt": "切到 codex",
+        })
+        p = self.guard("claude", cwd=proj, session="chat-1", stdin=payload)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = _json(p)
+        self.assertEqual(out.get("decision"), "block", out)
+        self.assertIn("codex", out.get("reason", ""))
+        self.assertTrue(_wait_for(agent_record.exists))
+        self.assertIn("(switch) 会话因聊天文字切换：claude → codex", (proj / ".context" / "PROJECT_STATE.md").read_text(encoding="utf-8"))
+        rec = json.loads(agent_record.read_text(encoding="utf-8").splitlines()[0])
+        prompt_file = Path(rec["argv"][0].split("/prompt-")[0]) if False else None
+        # launched instruction points at the generated prompt file
+        self.assertIn("prompt-", rec["argv"][0])
+        self.assertIn("Codex 会话", rec["argv"][0])
+
+        # a normal sentence mentioning switching does not trigger
+        before = len(agent_record.read_text(encoding="utf-8").splitlines())
+        normal = json.dumps({
+            "hook_event_name": "UserPromptSubmit",
+            "cwd": str(proj),
+            "session_id": "chat-1",
+            "prompt": "帮我检查一下切换会话的逻辑有没有 bug",
+        })
+        p2 = self.guard("claude", cwd=proj, session="chat-1", stdin=normal)
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        time.sleep(0.2)
+        self.assertEqual(len(agent_record.read_text(encoding="utf-8").splitlines()), before)
+
+        # same-agent text switch defaults to Claude and blocks
+        fake_claude, claude_record = self.make_failover_fake()
+        self.write_config(
+            self.write_fixture({"claude": {"five_hour": {"remaining_percent": 80}}}),
+            failover_cmd=fake_claude,
+            failover={"mode": "background", "background_command": fake_claude},
+            switch={"auto": False},
+        )
+        same = json.dumps({
+            "hook_event_name": "UserPromptSubmit",
+            "cwd": str(proj),
+            "session_id": "chat-2",
+            "prompt": "切换会话",
+        })
+        p3 = self.guard("claude", cwd=proj, session="chat-2", stdin=same)
+        self.assertEqual(p3.returncode, 0, p3.stderr)
+        out3 = _json(p3)
+        self.assertEqual(out3.get("decision"), "block", out3)
+        self.assertTrue(_wait_for(claude_record.exists))
+        c_rec = json.loads(claude_record.read_text(encoding="utf-8").splitlines()[0])
+        self.assertIn("Claude Code 会话", c_rec["prompt"])
+        self.assertIn("(switch) 会话因聊天文字切换：claude → claude", (proj / ".context" / "PROJECT_STATE.md").read_text(encoding="utf-8"))
+
+        # Antigravity PreInvocation keeps the strict schema and injects a message.
+        pre = json.dumps({
+            "hookEventName": "PreInvocation",
+            "cwd": str(proj),
+            "conversationId": "chat-agy",
+            "prompt": "切到 gemini",
+        })
+        p4 = self.guard("antigravity", cwd=proj, session="chat-agy", stdin=pre)
+        self.assertEqual(p4.returncode, 0, p4.stderr)
+        out4 = _json(p4)
+        self.assertEqual(set(out4.keys()), {"injectSteps", "terminationBehavior"})
+        self.assertEqual(out4["terminationBehavior"], "")
+        self.assertTrue(out4["injectSteps"])
+        self.assertIn("gemini", out4["injectSteps"][0]["systemMessage"]["systemMessage"].lower())
+
+    def test_guard_auto_context_switch_blocks_carries_prompt_and_dedups(self):
+        brain = self.make_brain()
+        proj = self.init_project(brain, "auto-context-proj")
+        fo_cmd, record = self.make_failover_fake()
+        transcript = self.tmp / "auto-context.jsonl"
+        transcript.write_text(
+            "{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":50,\"cache_creation_input_tokens\":100,\"cache_read_input_tokens\":850}}}\n",
+            encoding="utf-8",
+        )
+        self.write_config(
+            self.write_fixture({"claude": {"five_hour": {"remaining_percent": 80}}}),
+            failover_cmd=fo_cmd,
+            failover={"mode": "background", "background_command": fo_cmd},
+            switch={"auto": True, "enabled": True, "context_switch_tokens": 800},
+        )
+        payload = json.dumps({
+            "hook_event_name": "UserPromptSubmit",
+            "cwd": str(proj),
+            "session_id": "auto-1",
+            "prompt": "请继续重构模块 X",
+            "transcript_path": str(transcript),
+        })
+        p = self.guard("claude", cwd=proj, session="auto-1", stdin=payload)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = _json(p)
+        self.assertEqual(out.get("decision"), "block", out)
+        self.assertIn("上下文", out.get("reason", ""))
+        self.assertTrue(_wait_for(record.exists))
+        rec = json.loads(record.read_text(encoding="utf-8").splitlines()[0])
+        self.assertEqual(rec["cwd"], str(proj.resolve()))
+        self.assertIn("Claude Code 会话", rec["prompt"])
+        self.assertIn("请继续重构模块 X", rec["prompt"])
+        self.assertIn(str(transcript), rec["prompt"])
+        self.assertIn("(auto) 会话因上下文过长切换：claude → claude", (proj / ".context" / "PROJECT_STATE.md").read_text(encoding="utf-8"))
+        state = json.loads((self.home / ".local" / "state" / "agent-brain" / "switch.json").read_text(encoding="utf-8"))
+        self.assertTrue(state.get("auto_switched"))
+        before_entries = _json(_run(["state", "--project", str(proj), "--json"], self.home, brain))["session_log_entries"]
+
+        # Same session prompts are blocked from continuing in the old context and do not launch again.
+        payload2 = json.dumps({
+            "hook_event_name": "UserPromptSubmit",
+            "cwd": str(proj),
+            "session_id": "auto-1",
+            "prompt": "第二条消息",
+            "transcript_path": str(transcript),
+        })
+        p2 = self.guard("claude", cwd=proj, session="auto-1", stdin=payload2)
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        out2 = _json(p2)
+        self.assertEqual(out2.get("decision"), "block", out2)
+        self.assertIn("已超过阈值并自动切换", out2.get("reason", ""))
+        time.sleep(0.2)
+        self.assertEqual(len([l for l in record.read_text(encoding="utf-8").splitlines() if l.strip()]), 1)
+        after_entries = _json(_run(["state", "--project", str(proj), "--json"], self.home, brain))["session_log_entries"]
+        self.assertEqual(after_entries, before_entries)
+
+    def test_watcher_auto_context_switches_same_agent_any_target(self):
+        brain = self.make_brain()
+        proj = self.init_project(brain, "watch-context-proj")
+        fake_agent, agent_record, fake_term, term_record = self.make_switch_fakes("watchctx")
+        cmd = ["python3", str(fake_agent), str(agent_record), "{prompt}"]
+        transcript = self.tmp / "watch-context-transcript.jsonl"
+        transcript.write_text(
+            "{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":900}}}\n",
+            encoding="utf-8",
+        )
+        self.write_config(
+            self.write_fixture({"codex": [{"active": True, "five_hour": {"remaining_percent": 50}}]}),
+            switch={
+                "auto": True,
+                "enabled": True,
+                "context_switch_tokens": 800,
+                "auto_context_idle_seconds": 0,
+                "commands": {"codex": cmd},
+                "terminal_command": ["python3", str(fake_term), str(term_record), "{script}"],
+            },
+        )
+        marker = {
+            "agent": "codex",
+            "event": "UserPromptSubmit",
+            "cwd": str(proj),
+            "project": str(proj),
+            "session_id": "watch-ctx-1",
+            "transcript_path": str(transcript),
+            "origin": "terminal",
+            "updated_at": time.time(),
+            "updated_at_iso": quota._iso(),
+        }
+        quota.write_active(self.home, marker)
+        data = _json(_run(["watch-quota", "--json"], self.home, brain))
+        self.assertTrue(data["ok"], data)
+        self.assertEqual(data["status"], "triggered")
+        self.assertEqual(data["trigger_reason"], "context")
+        self.assertEqual(data["context_tokens"], 1000)
+        self.assertEqual(data["context_threshold"], 800.0)
+        action = data["actions"][0]
+        self.assertEqual(action["type"], "switch")
+        self.assertEqual(action["from"], "codex")
+        self.assertEqual(action["target"], "codex")
+        self.assertEqual(action["status"], "switched")
+        self.assertEqual(action["mode"], "terminal")
+        self.assertTrue(_wait_for(agent_record.exists))
+        self.assertTrue(_wait_for(Path(str(term_record) + ".result").exists))
+        rec = json.loads(agent_record.read_text(encoding="utf-8").splitlines()[0])
+        self.assertEqual(rec["cwd"], str(proj.resolve()))
+        prompt_file = Path(action["prompt_file"])
+        self.assertTrue(prompt_file.is_file())
+        prompt_text = prompt_file.read_text(encoding="utf-8")
+        self.assertIn("Codex 会话", prompt_text)
+        self.assertIn("上下文约 1000 tokens", prompt_text)
+        self.assertIn("(auto) 会话因上下文过长切换：codex → codex", (proj / ".context" / "PROJECT_STATE.md").read_text(encoding="utf-8"))
+        before = len(agent_record.read_text(encoding="utf-8").splitlines())
+
+        again = _json(_run(["watch-quota", "--json"], self.home, brain))
+        self.assertEqual(again["status"], "already-switched")
+        time.sleep(0.2)
+        self.assertEqual(len(agent_record.read_text(encoding="utf-8").splitlines()), before)
+
+    def test_watcher_auto_context_waits_for_idle_transcript(self):
+        brain = self.make_brain()
+        proj = self.init_project(brain, "watch-context-idle")
+        fake_agent, agent_record, fake_term, term_record = self.make_switch_fakes("watchidle")
+        cmd = ["python3", str(fake_agent), str(agent_record), "{prompt}"]
+        transcript = self.tmp / "watch-idle-transcript.jsonl"
+        transcript.write_text(
+            "{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":1000}}}\n",
+            encoding="utf-8",
+        )
+        self.write_config(
+            self.write_fixture({"codex": [{"active": True, "five_hour": {"remaining_percent": 50}}]}),
+            switch={
+                "auto": True,
+                "enabled": True,
+                "context_switch_tokens": 800,
+                "auto_context_idle_seconds": 60,
+                "commands": {"codex": cmd},
+                "terminal_command": ["python3", str(fake_term), str(term_record), "{script}"],
+            },
+        )
+        marker = {
+            "agent": "codex",
+            "event": "UserPromptSubmit",
+            "cwd": str(proj),
+            "project": str(proj),
+            "session_id": "watch-idle-1",
+            "transcript_path": str(transcript),
+            "origin": "terminal",
+            "updated_at": time.time(),
+            "updated_at_iso": quota._iso(),
+        }
+        quota.write_active(self.home, marker)
+        data = _json(_run(["watch-quota", "--json"], self.home, brain))
+        self.assertEqual(data["status"], "healthy", data)
+        self.assertEqual(data["context_tokens"], 1000)
+        self.assertIn("context_idle_wait_seconds", data)
+        self.assertFalse(agent_record.exists())
+        self.assertFalse(term_record.exists())
 
 class TestHarnessHelpers(unittest.TestCase):
     def test_link_state_variants(self):
