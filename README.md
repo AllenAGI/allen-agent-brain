@@ -20,7 +20,7 @@
 `allen-agent-brain` 的做法：
 
 1. 把全局契约写成根 `AGENTS.md`（跨工具标准），把共享记忆写成 `.context/` 下的纯 Markdown；
-2. `brain install` 把每个 harness 的**全局指令文件**和 `~/.agents/brain` 软链接到本仓库 → 任何项目里的任何 agent 会话都自动读到同一份契约与交接状态；
+2. `brain install` 把每个 harness 的**全局指令文件**和 `~/.agents/brain` 软链接到本仓库 → 任何项目里的任何 agent 会话都自动读到同一份全局契约与跨项目规则；项目任务交接读该项目自己的 `.context/PROJECT_STATE.md`；
 3. 每个 skill 只保留一个真实目录（仓库 `skills/` 或注册的外部目录），`brain sync` 只建符号链接 → 所有 harness 看到同一个 skill 集合，不复制、不漂移。
 
 ## 两个参考的映射
@@ -28,7 +28,7 @@
 | 能力 | 来自 | 本仓库实现 |
 | --- | --- | --- |
 | 准则 / 操作契约 | linkspawn-create-context | `AGENTS.md` + `CLAUDE.md`（`@AGENTS.md` 别名） |
-| 交接状态 | linkspawn-create-context | `.context/PROJECT_STATE.md` + `brain handoff` / `brain state` |
+| 交接状态 | linkspawn-create-context | 项目级 `.context/PROJECT_STATE.md` + `brain handoff` / `brain state`；全局 `PROJECT_STATE.md` 只记 brain 仓库自身，缺项目交接用空模板兜底 |
 | 决策日志（append-only） | linkspawn-create-context | `.context/DECISIONS.md` + `brain decision` |
 | 教训日志（append-only） | linkspawn-create-context | `.context/LESSONS.md` + `brain lesson` |
 | Skill 单一真实来源 | skillgram | 仓库 `skills/` hub + 机器本地外部注册表 `sources.json` |
@@ -62,7 +62,7 @@ harness 全局指令链接:                          harness skills 目录:
 
 外部 skill 的唯一真实目录不搬进仓库，只登记到 `~/.config/agent-brain/sources.json`（机器本地、不进 git），然后同样被链接进每个 harness。
 
-**两层结构（推荐）**：全局 brain 放跨项目共享的准则、决策、教训、skills；每个活跃项目用 `brain init` 生成一份很轻的项目级文件，只放该项目自己的交接状态以及项目专属的决策/教训：
+**两层结构（推荐）**：全局 brain 放跨项目共享的准则、决策、教训、skills，以及 `allen-agent-brain` 仓库自身的 `PROJECT_STATE.md`；每个活跃项目用 `brain init` 生成一份很轻的项目级文件，只放该项目自己的交接状态以及项目专属的决策/教训：
 
 ```text
 ~/.agents/brain/                 全局：AGENTS.md、跨项目 DECISIONS/LESSONS、skill hub
@@ -139,7 +139,7 @@ brain lesson "跨项目教训" ...
 - `.context/` 解析：`--scope project` 或 `--project` 不给路径时从当前目录向上找最近的 `.context/PROJECT_STATE.md`；在项目子目录里也能用。
 - 项目迁移/删除后：`brain projects --forget <path>` 从活跃清单移除（它不会删除项目文件）。
 - 没有 `brain init` 的项目照常继承全局准则/技能，不需要任何项目文件。
-- 全局 `brain state` 只保留全局交接 + 活跃项目索引；每个项目有自己的 `PROJECT_STATE.md` / `PLAN.md` / `DECISIONS.md` / `LESSONS.md`。
+- 全局 `brain state` 只保留 `allen-agent-brain` 仓库自身状态 + 活跃项目索引；每个项目有自己的 `PROJECT_STATE.md` / `PLAN.md` / `DECISIONS.md` / `LESSONS.md`；没有项目交接时使用 `EMPTY_STATE_TEMPLATE` 空模板兜底，不读取全局 `PROJECT_STATE.md` 冒充项目交接。
 
 ## 命令
 
@@ -216,7 +216,7 @@ brain status          # 确认 drift=0、项目状态完整
    - 用 hook 记录的活跃会话标记（`~/.local/state/agent-brain/active.json`）找到当前 agent 和项目；
    - 当前 agent 剩余 ≤ `exhausted_below`（默认 0，即真正耗尽；被 `limit_reached` 视为 0）时，自动向项目 `PROJECT_STATE.md`（无项目级则全局）追加一条兜底交接（`(auto) 会话因额度耗尽中断...`）；
    - **只有当当前 agent 不是 Claude、且目标是 Claude 时**才自动接力：先确认 Claude 自身剩余 ≥ 5%（`min_target_remaining`），再用 `brain resume-prompt` 生成续跑提示。默认 `mode: "auto"` 会按源会话环境（hook 从 `/proc` 祖先链记录 `origin`: `vscode` 或 `terminal`）选择接力方式：
-     - **VS Code 启动的源会话（`origin=vscode`）**：先按项目目录名查找并聚焦**原来的 VS Code 窗口**（不会调用 `code -r` 或打开新窗口；找不到原窗口就报错失败并保留 prompt 文件）。然后派发 `vscode://allen-local.agent-brain-failover/open?prompt=<短指令>&nonce=<id>`；仓库自带的小扩展调用官方 Claude Code 的 `claude-vscode.sidebar.open({prompt})`，在**右侧 Secondary Side Bar**（不是编辑器标签页）新开 Claude 会话并预填读取 `failover/prompt-*.md` 的指令，写 ready 标记；watcher 等到 ready 后聚焦同一窗口并发送 Ctrl+Enter，自动把会话发进去。依赖已安装 helper 扩展（源码 `contrib/vscode/agent-brain-failover/`，安装/升级步骤见 `contrib/vscode/README.md`；一个已打开的 VS Code 窗口需 Reload Window 一次才会加载它）。
+     - **VS Code 启动的源会话（`origin=vscode`）**：先按项目目录名查找并聚焦**原来的 VS Code 窗口**（不会调用 `code -r` 或打开新窗口；找不到原窗口就报错失败并保留 prompt 文件）。然后派发 `vscode://allen-local.agent-brain-failover/open?prompt=<短指令>&nonce=<id>`；短指令先说明**全局契约/跨项目规则始终生效**（全局 `AGENTS.md` / `DECISIONS.md` / `LESSONS.md`），再让新会话以**项目自己的** `.context/PROJECT_STATE.md`（及 PLAN/DECISIONS/LESSONS）为项目交接主来源；不再指向状态目录里的交接文件，也不把全局 brain 的 `PROJECT_STATE.md` 当项目交接读；无项目交接时使用空模板兜底。helper 调官方 `claude-vscode.sidebar.open({prompt})` 在**右侧 Secondary Side Bar** 新开会话，等 webview 加载后再次聚焦侧栏并写 ready 标记；watcher 等到 ready 后聚焦同一窗口发送 Ctrl+Enter 自动发出。依赖已安装 helper 扩展（源码 `contrib/vscode/agent-brain-failover/`，安装/升级步骤见 `contrib/vscode/README.md`；一个已打开的 VS Code 窗口需 Reload Window 一次才会加载它）。
      - **终端启动的源会话（`origin=terminal`）**：弹出一个可见的 Windows Terminal 窗口（`wt.exe -w -1 new-tab wsl.exe -d Ubuntu -- bash launch-*.sh`），运行新的交互式 `claude` 会话。
      - 启动脚本/日志 `launch-*.sh` / `terminal-*.log` / `vscode-*.log` 同在 `failover/` 目录；VS Code 桥接成功的日志会记录 `focus` / `uri` / `bridge_ready` / `submit` 各步 rc。
    - Claude 自己额度耗尽时**不会**自动切到其他 agent；任何其他 target 都会被拒绝执行。
@@ -294,7 +294,7 @@ brain switch --dry-run               # 只生成计划/prompt，不写交接、�
 - 目标 agent：`claude`、`codex`、`antigravity`、`gemini`、`qwen`；默认同源 agent。
 - 目标 `claude`：走现有 failover 路由 —— `origin=vscode` 聚焦原窗口并打开右侧 Claude Code 侧边栏 helper 自动发送；`origin=terminal` 弹可见 Windows Terminal 交互 `claude`。
 - 目标其他 agent：在可见 Windows Terminal 交互窗口启动对应 CLI（默认命令见下），保留文字输入；不伪装成 VS Code 扩展界面。
-- 完整续跑提示（含状态文件、最近交接、旧 transcript 路径、必要时当前请求）写入 `~/.local/state/agent-brain/switch/prompt-*.md`；脚本与日志同目录。
+- 新会话第一条指令同时列出全局 `AGENTS.md` / `DECISIONS.md` / `LESSONS.md`（全局契约始终生效）与本项目的 `.context/PROJECT_STATE.md`、`PLAN.md`、`DECISIONS.md`、`LESSONS.md`（项目交接主来源）；有项目交接时不读取全局 brain 的 `PROJECT_STATE.md`，也不再把 `~/.local/state/agent-brain/.../prompt-*.md` 当交接文件；没有项目交接时使用空模板兜底。完整续跑提示仍写 `~/.local/state/agent-brain/switch/prompt-*.md` 作为日志/排障备份；脚本与日志同目录。
 - 交接默认追加 `(switch) 会话因聊天文字切换：from → to` / `(switch) 会话切换：from → to（手动/CLI）` / `(auto) 会话因上下文过长切换：from → to（约 N tokens，阈值 T）`。
 
 可选配置（`~/.config/agent-brain/config.json`，缺省见 `brain/quota.py` 的 `DEFAULT_SWITCH`）：
@@ -338,7 +338,7 @@ brain switch --dry-run               # 只生成计划/prompt，不写交接、�
 | --- | --- |
 | `AGENTS.md` | 全局操作契约：护栏、完成定义、多 agent 协作规则、会话流程 |
 | `CLAUDE.md` | 只给读 `CLAUDE.md` 的工具的薄别名（`@AGENTS.md`） |
-| `.context/PROJECT_STATE.md` | 共享交接状态：阶段、焦点、下一步、阻塞、会话日志 |
+| `.context/PROJECT_STATE.md` | `allen-agent-brain` 仓库自身状态/交接（精简；不作为项目交接；缺项目交接用 `EMPTY_STATE_TEMPLATE` 空模板兜底） |
 | `.context/ARCHITECTURE.md` | 系统设计、模块边界、harness 路径表、数据流 |
 | `.context/DECISIONS.md` | append-only 决策日志（DR-NNN） |
 | `.context/LESSONS.md` | append-only 教训日志 |

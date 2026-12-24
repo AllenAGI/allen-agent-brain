@@ -9,6 +9,7 @@ URI handler:
 
 It calls the official Claude Code command `claude-vscode.sidebar.open` with
 `{ prompt }` so the resume prompt opens in the Secondary Side Bar (not an
-editor tab), focuses Claude's input, and writes a ready marker under
+editor tab), waits for the webview to load, re-focuses the side bar view, and
+writes a ready marker under
 `~/.local/state/agent-brain/vscode-ready/<nonce>.json`. The brain watcher waits
 for that marker, then submits the prefilled prompt via Windows keyboard input.

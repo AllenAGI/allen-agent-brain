@@ -1,24 +1,37 @@
-# PROJECT_STATE.md — allen-agent-brain
+# PROJECT_STATE.md — allen-agent-brain（全局/仓库自身状态）
 
 **Last updated:** 2026-12-24
 **Owner:** project maintainers
-**Current focus:** v0.1.0 release snapshot — shared contract, handoff state, quota-aware failover, session/agent switching and skill hub
+**Current phase:** v0.1.0 已上线（共享契约 + 交接状态 + 额度/会话接力）
+**Current focus:** 全局 PROJECT_STATE 收敛为仓库自身状态；缺失项目交接用空模板兜底；新会话同时读全局规则与项目交接
 
-This file is the shared handoff state across agents. The sanitized release
-snapshot contains the project-level state only; personal machine state and
-private project handoffs stay outside the published repository.
+> 本文件只记录 `allen-agent-brain` 仓库自身的状态与全局级事项；具体项目的任务交接写在各项目的 `.context/PROJECT_STATE.md`。
+> 项目会话不把本文件当项目交接；找不到项目级交接时使用 `brain/context.py` 的 `EMPTY_STATE_TEMPLATE` 空模板兜底（不读取本文件当前状态）。
 
-## Current state
+## Active work
 
-- `brain` CLI (Python 3.9+ stdlib only): `status`, `doctor`, `sync`, `install`, `list`, `lint`, `new`, `register` / `unregister`, `init`, `projects`, `state`, `handoff`, `decision`, `lesson`, `quota-guard`, `watch-quota`, `resume-prompt`, `switch`, `hooks`, `quota-service`.
-- Two scopes: global brain in `.context/` plus per-project `.context/{PROJECT_STATE,PLAN,DECISIONS,LESSONS}.md` created by `brain init`; state is append-friendly and append-only for decisions/lessons.
-- Quota guard / watcher: hooks for Claude Code, Codex and Antigravity; quota exhausted triggers fallback handoff and Claude-only failover; default run-to-exhaustion thresholds; origin-aware routing (`vscode` → original VS Code window's Claude Code Secondary Side Bar with auto-submit via helper extension; `terminal` → visible Windows Terminal `claude` window).
-- Session / agent switching (`brain switch` + `brain/switch.py`): chat text triggers (`切换会话`, `切换会话继续任务`, `切到 <agent>`, `切换到 <agent>`, `/switch`, `switch to`), CLI `brain switch [target] [--to ...]`, and automatic context-length switch. Defaults to same agent and supports `claude`, `codex`, `antigravity`, `gemini`, `qwen`; default context switch threshold is `600,000` tokens (`context_switch_tokens=600000`, configurable; set 0 to use 1M × 80% fallback). Hook switches block the old prompt with `decision=block` and carry the pending request; watcher switches after transcript idle; per-session dedup in `switch.json`; non-Claude targets launch visible Windows Terminal interactive CLI sessions.
-- VS Code bridge extension source lives in `contrib/vscode/agent-brain-failover/` with a stdlib-only VSIX builder in `contrib/vscode/build_vsix.py`.
-- Tests: 55 stdlib `unittest` tests cover link state machine, lint, project scope, hooks, quota guard, failover routing, VS Code bridge readiness/timeout, switch triggers, context thresholds and any-agent launch.
+- `brain` CLI（纯 Python 标准库）：`status` / `doctor` / `sync` / `install` / `list` / `lint` / `new` / `register` / `unregister` / `init` / `projects` / `state` / `handoff` / `decision` / `lesson` / `quota-guard` / `watch-quota` / `resume-prompt` / `switch` / `hooks` / `quota-service`。
+- 全局契约 `AGENTS.md` 通过符号链接接入 Claude Code / Codex / Antigravity / Gemini CLI / Qwen Code；活跃项目登记在机器本地 `~/.config/agent-brain/projects.json`，项目交接在各自 `.context/`。
+- 额度自动化：`quota-guard` hooks（Claude Code/Codex/Antigravity）、`watch-quota` systemd 服务、耗尽兜底 handoff、仅允许目标 Claude 的 failover、VS Code 原窗口右侧栏 helper 自动发送。
+- 会话/Agent 切换（`brain/switch.py`）：聊天文字触发（`切换会话` / `切到 <agent>` / `/switch`）、CLI `brain switch [target]`、自动上下文阈值（默认 600,000 tokens）；默认同 agent，可切到 claude/codex/antigravity/gemini/qwen；新会话首条指令同时读全局契约/决策/教训与项目 `.context` 交接；缺失项目交接使用空模板兜底。
+- VS Code helper 扩展 `contrib/vscode/agent-brain-failover` 等待 webview 加载并重新聚焦侧栏后写 ready，由 watcher 自动发送；已打开窗口需 Reload Window 加载新版。
+- 测试：57 项 stdlib `unittest`，覆盖链接状态机、lint、项目作用域、hooks、额度与上下文切换、任意 agent 启动、提示词全局规则与空模板兜底、VS Code bridge 自动发送流程。
 
 ## Next actions
 
-1. Review the sanitized repository and push updates to the chosen GitHub remote.
-2. Add CI badge / release notes if needed; keep live machine handoff state out of the public repository.
-3. Continue hardening Windows-native harness coverage and cross-machine sync on demand.
+1. 已打开的 VS Code 窗口执行 `Developer: Reload Window` 加载新版 helper；确认切换自动发送与项目交接读取。
+2. 新项目或临时目录没有 `.context/PROJECT_STATE.md` 时使用空模板兜底；需要长期协作时先 `brain init`。
+3. 保持全局 `PROJECT_STATE.md` 精简，只记仓库自身状态/全局事项；项目进展写项目级 `.context`。
+4. 按需查看 `~/.local/state/agent-brain/{watch,switch}.log` 验证跨 agent 接力。
+
+## Blockers & open questions
+
+- Windows 原生 harness 目录尚未纳入 WSL/Linux 符号链接覆盖范围。
+- 本机当前未安装 qwen CLI，切换到 qwen 会返回 CLI not found；其他未安装 agent CLI 同理。
+- 非 Claude agent 的自动上下文检测依赖对应 hook/transcript 暴露 token usage。
+
+## Session log
+
+### 2026-12-24 · claude
+- Did: 同步会话切换/上下文自动检测、VS Code 侧边栏自动发送可靠性修复（项目优先交接提示、helper 等待 webview 并聚焦侧栏）以及全局 PROJECT_STATE 收敛与空模板兜底；57 项测试全过，lint/doctor 通过。
+- Next: 保持仓库为干净的 v0.1.0 发布快照；后续更新按脱敏快照同步。

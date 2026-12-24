@@ -1349,7 +1349,9 @@ class TestQuota(BrainTestCase):
         self.assertEqual(term_rec["script"], str(script))
         claude_rec = json.loads(record.read_text(encoding="utf-8").splitlines()[0])
         self.assertEqual(claude_rec["cwd"], str(proj.resolve()))
-        self.assertIn(str(prompt_file), claude_rec["prompt"])
+        self.assertIn(str(proj.resolve() / ".context" / "PROJECT_STATE.md"), claude_rec["prompt"])
+        self.assertIn("Claude Code 会话", claude_rec["prompt"])
+        self.assertNotIn(str(prompt_file), claude_rec["prompt"])
         result = json.loads(Path(str(term_record) + ".result").read_text(encoding="utf-8"))
         self.assertEqual(result["rc"], 0, result)
 
@@ -1480,8 +1482,9 @@ class TestQuota(BrainTestCase):
         self.assertTrue(uri.startswith("vscode://allen-local.agent-brain-failover/open?prompt="))
         self.assertIn("&nonce=", uri)
         decoded = unquote(uri.split("prompt=", 1)[1].split("&nonce=", 1)[0])
-        self.assertIn(fail["prompt_file"], decoded)
-        self.assertIn("Claude 会话", decoded)
+        self.assertIn(str(proj.resolve() / ".context" / "PROJECT_STATE.md"), decoded)
+        self.assertIn("Claude Code 会话", decoded)
+        self.assertNotIn(fail["prompt_file"], decoded)
         self.assertTrue(fail["submitted"])
         self.assertTrue(_wait_for(submit_record.exists))
         submit_cmd = json.loads(submit_record.read_text(encoding="utf-8").splitlines()[0])
@@ -1672,7 +1675,8 @@ class TestQuota(BrainTestCase):
         self.assertTrue(_wait_for(Path(str(term_record) + ".result").exists))
         rec = json.loads(agent_record.read_text(encoding="utf-8").splitlines()[0])
         self.assertEqual(rec["cwd"], str(proj.resolve()))
-        self.assertIn(str(data["launch"]["prompt_file"]), rec["argv"][0])
+        self.assertIn(str(proj.resolve() / ".context" / "PROJECT_STATE.md"), rec["argv"][0])
+        self.assertNotIn(str(data["launch"]["prompt_file"]), rec["argv"][0])
         prompt_text = Path(data["launch"]["prompt_file"]).read_text(encoding="utf-8")
         self.assertIn("Codex 会话", prompt_text)
         self.assertIn("继续完成 switch", prompt_text)
@@ -1710,7 +1714,8 @@ class TestQuota(BrainTestCase):
                 self.assertTrue(_wait_for(lambda: len(agent_record.read_text(encoding="utf-8").splitlines()) > before))
                 self.assertEqual(data["launch"]["mode"], "terminal")
                 a_rec = json.loads(agent_record.read_text(encoding="utf-8").splitlines()[-1])
-                self.assertIn(str(data["launch"]["prompt_file"]), a_rec["argv"][0])
+                self.assertIn(str(proj.resolve() / ".context" / "PROJECT_STATE.md"), a_rec["argv"][0])
+                self.assertNotIn(str(data["launch"]["prompt_file"]), a_rec["argv"][0])
             state_text = (proj / ".context" / "PROJECT_STATE.md").read_text(encoding="utf-8")
             self.assertIn(f"(switch) 会话切换：codex → {target}", state_text)
 
@@ -1766,10 +1771,11 @@ class TestQuota(BrainTestCase):
         self.assertTrue(_wait_for(agent_record.exists))
         self.assertIn("(switch) 会话因聊天文字切换：claude → codex", (proj / ".context" / "PROJECT_STATE.md").read_text(encoding="utf-8"))
         rec = json.loads(agent_record.read_text(encoding="utf-8").splitlines()[0])
-        prompt_file = Path(rec["argv"][0].split("/prompt-")[0]) if False else None
-        # launched instruction points at the generated prompt file
-        self.assertIn("prompt-", rec["argv"][0])
+        # launched instruction points directly at the project's handoff file
+        self.assertIn(str(proj.resolve() / ".context" / "PROJECT_STATE.md"), rec["argv"][0])
         self.assertIn("Codex 会话", rec["argv"][0])
+        self.assertNotIn("/failover/", rec["argv"][0])
+        self.assertNotIn("/switch/prompt-", rec["argv"][0])
 
         # a normal sentence mentioning switching does not trigger
         before = len(agent_record.read_text(encoding="utf-8").splitlines())
@@ -1979,6 +1985,74 @@ class TestQuota(BrainTestCase):
         self.assertIn("context_idle_wait_seconds", data)
         self.assertFalse(agent_record.exists())
         self.assertFalse(term_record.exists())
+
+    def test_prompts_include_global_rules_and_empty_template_fallback(self):
+        brain = self.make_brain()
+        proj = self.init_project(brain, "prompt-global-proj")
+        uninit = self.tmp / "uninitialized-proj"
+        uninit.mkdir()
+        old_brain = os.environ.get("AGENT_BRAIN_HOME")
+        os.environ["AGENT_BRAIN_HOME"] = str(brain)
+        try:
+            # initialized project: global contract/decisions/lessons + project handoff; never global PROJECT_STATE
+            inst = quota.build_direct_instruction(proj, source="codex", target_label="Claude Code", user_prompt="继续任务")
+            self.assertIn(str(brain / "AGENTS.md"), inst)
+            self.assertIn(str(brain / ".context" / "DECISIONS.md"), inst)
+            self.assertIn(str(brain / ".context" / "LESSONS.md"), inst)
+            self.assertIn(str(proj.resolve() / ".context" / "PROJECT_STATE.md"), inst)
+            self.assertNotIn(str(brain / ".context" / "PROJECT_STATE.md"), inst)
+            self.assertIn("继续任务", inst)
+            self.assertLess(inst.index("全局契约"), inst.index("本项目交接"))
+            # project missing state -> empty fallback template, no global brain state masquerading as handoff
+            fb = quota.build_direct_instruction(uninit, source="claude", target_label="Codex")
+            self.assertIn("空模板兜底", fb)
+            self.assertIn(str(brain / "AGENTS.md"), fb)
+            self.assertIn(str(brain / ".context" / "DECISIONS.md"), fb)
+            self.assertNotIn(str(brain / ".context" / "PROJECT_STATE.md"), fb)
+            rp = quota.build_resume_prompt(None, "codex")
+            self.assertIn("空模板兜底", rp)
+            self.assertIn(str(brain / "AGENTS.md"), rp)
+            self.assertIn(str(brain / ".context" / "DECISIONS.md"), rp)
+            self.assertNotIn(str(brain / ".context" / "PROJECT_STATE.md"), rp)
+        finally:
+            if old_brain is None:
+                os.environ.pop("AGENT_BRAIN_HOME", None)
+            else:
+                os.environ["AGENT_BRAIN_HOME"] = old_brain
+        tpl = context.empty_state_text("2026-12-24")
+        self.assertIn("空模板兜底", tpl)
+        self.assertIn("**Last updated:** 2026-12-24", tpl)
+        self.assertIn("## Next actions", tpl)
+
+    def test_switch_in_uninitialized_dir_uses_empty_fallback_without_polluting_global_state(self):
+        brain = self.make_brain()
+        uninit = self.tmp / "loose-dir"
+        uninit.mkdir()
+        fake_agent, agent_record, fake_term, term_record = self.make_switch_fakes("loose")
+        cmd = ["python3", str(fake_agent), str(agent_record), "{prompt}"]
+        self.write_config(
+            self.write_fixture({"claude": {"five_hour": {"remaining_percent": 80}}}),
+            switch={
+                "auto": False,
+                "commands": {"codex": cmd},
+                "terminal_command": ["python3", str(fake_term), str(term_record), "{script}"],
+            },
+        )
+        self.assertEqual(self.guard("claude", cwd=uninit, session="loose-1").returncode, 0)
+        global_before = (brain / ".context" / "PROJECT_STATE.md").read_text(encoding="utf-8")
+        p = _run(["switch", "codex", "--json"], self.home, brain)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        data = _json(p)
+        self.assertTrue(data["ok"], data)
+        self.assertEqual(data["scope"], "fallback")
+        self.assertTrue(data["handoff"]["skipped"])
+        self.assertEqual((brain / ".context" / "PROJECT_STATE.md").read_text(encoding="utf-8"), global_before)
+        self.assertIn("空模板兜底", data["prompt"])
+        self.assertTrue(_wait_for(agent_record.exists))
+        rec = json.loads(agent_record.read_text(encoding="utf-8").splitlines()[0])
+        self.assertIn("空模板兜底", rec["argv"][0])
+        self.assertIn(str(brain / "AGENTS.md"), rec["argv"][0])
+        self.assertNotIn(str(brain / ".context" / "PROJECT_STATE.md"), rec["argv"][0])
 
 class TestHarnessHelpers(unittest.TestCase):
     def test_link_state_variants(self):

@@ -26,6 +26,20 @@ function logLine(message) {
   }
 }
 
+async function focusSidebarView() {
+  // Focus the Claude Code side bar view (not an editor panel). Repeating this
+  // after the webview has attached keeps the composer input focused.
+  for (const command of ['claudeVSCodeSidebarSecondary.focus', 'claudeVSCodeSidebar.focus']) {
+    try {
+      await vscode.commands.executeCommand(command);
+      return command;
+    } catch (_) {
+      // Try the other side bar location.
+    }
+  }
+  return '';
+}
+
 async function handleOpen(uri) {
   const query = new URLSearchParams(uri.query);
   const prompt = query.get('prompt');
@@ -36,14 +50,14 @@ async function handleOpen(uri) {
   logLine(`open nonce=${nonce} chars=${prompt.length}`);
   try {
     await vscode.commands.executeCommand('claude-vscode.sidebar.open', { prompt });
-    // Give the side bar webview time to create the fresh session and fill the composer.
-    await sleep(1200);
-    try {
-      await vscode.commands.executeCommand('claude-vscode.focus');
-    } catch (_) {
-      // Older versions may not register this command; the side bar already has focus.
-    }
-    await sleep(400);
+    // Wait for the fresh side bar webview to load; a short fixed delay was
+    // flaky under load and could submit before the composer existed.
+    await sleep(2500);
+    const focus1 = await focusSidebarView();
+    await sleep(1000);
+    const focus2 = await focusSidebarView();
+    await sleep(500);
+    logLine(`focus nonce=${nonce} ${focus1 || '-'} -> ${focus2 || '-'}`);
     if (/^[A-Za-z0-9._-]+$/.test(nonce)) {
       fs.mkdirSync(READY_DIR, { recursive: true });
       const tmp = path.join(READY_DIR, `.${nonce}.${process.pid}.tmp`);

@@ -21,6 +21,11 @@ and to report when the prefilled prompt is ready to submit.
 
 The extension handles
 `vscode://allen-local.agent-brain-failover/open?prompt=<encoded>&nonce=<id>`,
-calls `claude-vscode.sidebar.open` with `{ prompt }`, focuses Claude's input,
-and writes `~/.local/state/agent-brain/vscode-ready/<nonce>.json`. The watcher
-then focuses the matching VS Code window and sends Ctrl+Enter to submit.
+calls `claude-vscode.sidebar.open` with `{ prompt }`, waits for the side bar
+webview to finish loading, re-focuses the Claude side bar view (twice, so the
+composer input is active) and writes
+`~/.local/state/agent-brain/vscode-ready/<nonce>.json`. The watcher then
+focuses the matching VS Code window and sends Ctrl+Enter to submit.
+
+After upgrading the extension, reload every already-open VS Code window
+(`Developer: Reload Window`) so it loads the new extension code.

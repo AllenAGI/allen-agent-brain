@@ -105,3 +105,17 @@ Entry format:
 **Context:** 项目维护者 要求把会话切换的上下文阈值从默认 800,000（1,000,000 × 80%）改为 600,000 tokens。
 **Decision:** quota.DEFAULT_SWITCH 的 context_switch_tokens 默认值改为 600000：context_threshold 优先使用正数 context_switch_tokens=600000；若手动设为 0 才回退到 context_window_tokens × context_switch_percent / 100（默认 1,000,000 × 80% = 800,000）。同步更新 README/ARCHITECTURE/测试阈值断言；watcher 服务已重启加载。DR-012 其余设计不变。
 **Trade-offs accepted:** 当前默认模型按 1M 窗口调低到 60%；其他模型/更小窗口仍需在 config switch 中自行调整；阈值降低会更早触发自动切换，可能更快换到新会话但更早丢失旧会话上下文（新提示会引用旧 transcript 路径与最近交接）。
+
+## DR-014 — 交接提示直接读项目 .context；VS Code 自动发送等 webview 加载并重新聚焦侧栏 (2026-12-24)
+
+**Status:** Accepted
+**Context:** 项目维护者 反馈切换后的新会话读了 ~/.local/state/agent-brain/failover/prompt-*.md 和全局 allen-agent-brain/.context/PROJECT_STATE.md，而不是项目自己的 .context/PROJECT_STATE.md；且 某项目 03:14 的切换停在前台预填 prompt 未自动发出去。原因：短指令引导读状态目录 prompt 文件，build_switch_prompt 把全局 PROJECT_STATE 列在项目交接前；helper 固定等 1.2s 后调用 claude-vscode.focus 可能过早/导致侧栏失焦，webview 尚未 attach 时 Enter 丢失。
+**Decision:** 新增 build_direct_instruction 作为 failover/switch 新会话首条指令：有项目时直接列项目 .context/PROJECT_STATE.md（先读）、PLAN.md、DECISIONS.md、LESSONS.md 和全局 AGENTS.md，不列全局 brain 的 PROJECT_STATE.md，不提状态目录 prompt 文件；build_resume_prompt 和 build_switch_prompt 同步 project-first；prompt-*.md 仅保留为日志/排障备份。launch_claude_failover/_launch_terminal/_launch_vscode/_launch_terminal_agent 传递 instruction/user_prompt/transcript。VS Code helper 改为 sidebar.open 后等 2.5s，再连续两次执行 claudeVSCodeSidebarSecondary.focus（回退 claudeVSCodeSidebar.focus），每次间隔 1s/0.5s 后写 ready；移除 claude-vscode.focus；submit 仍聚焦原窗口 SendKeys Ctrl+Enter。VSIX 已重装，真实新窗口测试切换自动发出 io_message（text(389)），55 项测试全过。
+**Trade-offs accepted:** 新会话首条消息不再包含状态目录 prompt 文件全文，依赖项目 .context 交接完整性；helper ready 延迟约 4s（仍低于 10s 超时）；已打开的 VS Code 窗口需 Reload Window 加载新版 helper；用户应确保切换前项目交接已更新。
+
+## DR-015 — 全局 PROJECT_STATE 收敛为仓库自身状态；缺失项目交接用空模板兜底且新会话同时读全局规则 (2026-12-24)
+
+**Status:** Accepted
+**Context:** 项目维护者 指出全局 PROJECT_STATE 是否仍有必要、且新会话提示词只突出项目交接会让人担心看不到全局准则。原实现全局 PROJECT_STATE 堆了私有项目/机器交接历史；无项目 fallback 的提示指向全局 PROJECT_STATE 冒充项目交接；prompt 只列 global AGENTS.md，没列全局 DECISIONS/LESSONS。
+**Decision:** 重写全局 allen-agent-brain/.context/PROJECT_STATE.md 为精简的仓库自身状态（仅记录 brain 仓库自身/全局事项）。context.py 新增 EMPTY_STATE_TEMPLATE 和 empty_state_text()，DEFAULT_STATE 改为空模板兜底。build_direct_instruction/build_resume_prompt/build_switch_prompt：有项目时全局 AGENTS.md + 全局 DECISIONS.md + 全局 LESSONS.md 始终在前，随后项目 .context/PROJECT_STATE.md/PLAN/DECISIONS/LESSONS，不列全局 PROJECT_STATE；无项目 .context 时使用空模板兜底（不把全局状态当项目交接）。switch_session 对未初始化目录 scope=fallback 且不写全局 handoff；watch_once 额度兜底同样不污染全局；brain 仓库自身仍写全局 state。AGENTS.md/.context/README.md/README/ARCHITECTURE/skill 同步；新增 2 项测试，57 项全过。
+**Trade-offs accepted:** 未初始化目录不持久化切换/兜底 handoff（需要长期协作先 brain init）；全局状态不再承担跨项目交接日志；项目会话仍需读全局规则 + 项目交接两处；全局 PROJECT_STATE 仍被 status/doctor 视为必需文件。

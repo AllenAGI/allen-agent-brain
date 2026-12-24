@@ -706,6 +706,26 @@ def guard(
 # --------------------------------------------------------------------------- resume prompt / failover
 
 
+def global_rule_lines(brain: Path | None = None) -> list[tuple[Path, str]]:
+    """Global contract/decision/lesson files (never the global PROJECT_STATE as a project handoff)."""
+    brain = Path(brain) if brain is not None else paths.brain_root()
+    items = [
+        (brain / "AGENTS.md", "全局契约/护栏，始终生效，先读"),
+        (brain / ".context" / "DECISIONS.md", "全局跨项目决策"),
+        (brain / ".context" / "LESSONS.md", "全局跨项目教训"),
+    ]
+    return [(p, label) for p, label in items if p.is_file()]
+
+
+def is_brain_repo_path(path: Path | str) -> bool:
+    try:
+        p = Path(path).expanduser().resolve()
+        brain = paths.brain_root().resolve()
+        return p == brain or brain in p.parents
+    except OSError:
+        return False
+
+
 def build_resume_prompt(project_root, from_agent: str | None = None, home: Path | None = None, marker: dict | None = None) -> str:
     brain = paths.brain_root()
     source = from_agent or (marker or {}).get("agent") or "上一个 agent"
@@ -716,12 +736,27 @@ def build_resume_prompt(project_root, from_agent: str | None = None, home: Path 
         lines.append(f"你是接手 {source} 的 Claude 会话。{source} 的额度已耗尽，自动兜底交接已写入项目状态。")
         lines.append(f"当前项目：{root}")
         lines.append("")
-        lines.append("请先按全局契约读取：")
-        lines.append(f"- {brain}/AGENTS.md（全局准则）")
-        lines.append(f"- {brain}/.context/PROJECT_STATE.md（全局交接）")
-        lines.append(f"- {root}/.context/PROJECT_STATE.md（本项目交接）")
-        lines.append(f"- {root}/.context/DECISIONS.md（项目决策）")
-        lines.append(f"- {root}/.context/LESSONS.md（项目教训）")
+        lines.append("全局契约与跨项目规则始终生效；请先读全局规则，再以本项目 .context 为交接主来源：")
+        seen: set[str] = set()
+
+        def add(path: Path, label: str) -> None:
+            try:
+                if not Path(path).is_file():
+                    return
+                key = str(Path(path).resolve())
+            except OSError:
+                return
+            if key in seen:
+                return
+            seen.add(key)
+            lines.append(f"- {path}（{label}）")
+
+        for p, label in global_rule_lines(brain):
+            add(p, label)
+        add(root / ".context" / "PROJECT_STATE.md", "本项目交接，先读这个")
+        add(root / ".context" / "PLAN.md", "项目计划")
+        add(root / ".context" / "DECISIONS.md", "项目决策")
+        add(root / ".context" / "LESSONS.md", "项目教训")
         if summary.get("focus"):
             lines.append(f"当前焦点：{summary['focus']}")
         acts = summary.get("next_actions") or []
@@ -739,26 +774,83 @@ def build_resume_prompt(project_root, from_agent: str | None = None, home: Path 
             f'结束时运行：brain handoff --project {shlex.quote(str(root))} --agent claude --did "..." --next "..."。'
         )
     else:
-        summary = context.summarize_state(brain)
-        lines.append(f"你是接手 {source} 的 Claude 会话。{source} 的额度已耗尽（未解析到项目级上下文，使用全局状态）。")
+        lines.append(
+            f"你是接手 {source} 的 Claude 会话。{source} 的额度已耗尽；未找到项目级 .context/PROJECT_STATE.md，"
+            "使用空模板兜底（不把全局仓库状态当项目交接）。"
+        )
         lines.append("")
-        lines.append("请先按全局契约读取：")
-        lines.append(f"- {brain}/AGENTS.md")
-        lines.append(f"- {brain}/.context/PROJECT_STATE.md")
-        lines.append(f"- {brain}/.context/DECISIONS.md")
-        lines.append(f"- {brain}/.context/LESSONS.md")
-        if summary.get("focus"):
-            lines.append(f"当前焦点：{summary['focus']}")
-        acts = summary.get("next_actions") or []
-        if acts:
-            lines.append("全局 Next actions：")
-            lines.extend(f"{i}. {a}" for i, a in enumerate(acts, 1))
-        blockers = summary.get("blockers") or []
-        if blockers:
-            lines.append("已知阻塞：" + "；".join(blockers))
+        lines.append("全局契约与跨项目规则始终生效：")
+        for p, label in global_rule_lines(brain):
+            lines.append(f"- {p}（{label}）")
         lines.append("")
-        lines.append("从全局 Next actions / 最近交接继续未完成的工作，并严格遵守全局护栏。")
+        lines.append("空模板兜底（无项目交接）：")
+        lines.append("- Current focus: （未设置）")
+        lines.append("- Next actions: 从用户当前请求/最近上下文开始；如需长期协作，请在项目根运行 brain init 建立项目级 .context/。")
+        lines.append("- Blockers: None.")
+        lines.append("")
+        lines.append("严格遵守全局护栏；继续完成当前任务。")
         lines.append('结束时运行：brain handoff --agent claude --did "..." --next "..."。')
+    return "\n".join(lines)
+
+
+def build_direct_instruction(
+    cwd_path: Path,
+    source: str | None = None,
+    target_label: str = "Claude Code",
+    user_prompt: str | None = None,
+    transcript_path: str | None = None,
+) -> str:
+    """Short first message for a new session that reads global rules and project handoff directly."""
+    cwd_path = Path(cwd_path)
+    brain = paths.brain_root()
+    source_label = source or "上一个 agent"
+    project_state = cwd_path / ".context" / "PROJECT_STATE.md"
+    lines: list[str] = []
+    seen: set[str] = set()
+
+    def add(path: Path, label: str) -> None:
+        try:
+            if not Path(path).is_file():
+                return
+            key = str(Path(path).resolve())
+        except OSError:
+            return
+        if key in seen:
+            return
+        seen.add(key)
+        lines.append(f"- {path}（{label}）")
+
+    if project_state.is_file():
+        root = cwd_path
+        lines.append(
+            f"你是接手 {source_label} 工作的 {target_label} 会话。"
+            "全局契约与跨项目规则始终生效；项目交接以本项目 .context 为准："
+        )
+        for p, label in global_rule_lines(brain):
+            add(p, label)
+        add(root / ".context" / "PROJECT_STATE.md", "本项目交接，先读这个")
+        add(root / ".context" / "PLAN.md", "项目计划")
+        add(root / ".context" / "DECISIONS.md", "项目决策")
+        add(root / ".context" / "LESSONS.md", "项目教训")
+    else:
+        lines.append(
+            f"你是接手 {source_label} 工作的 {target_label} 会话。"
+            "全局契约始终生效；当前目录没有项目级 .context/PROJECT_STATE.md，使用空模板兜底："
+        )
+        for p, label in global_rule_lines(brain):
+            add(p, label)
+        lines.append("空模板兜底（无项目交接）：")
+        lines.append("- Current focus: （未设置）")
+        lines.append("- Next actions: 从用户当前请求开始；如需长期协作，请在项目根运行 `brain init` 建立项目级 `.context/`。")
+        lines.append("- Blockers: None.")
+    lines.append("从交接里的 Next actions / 最近交接继续未完成的任务，不要重复已完成的内容，并严格遵守全局与项目护栏。")
+    if user_prompt:
+        lines.append("")
+        lines.append("旧会话里用户刚提交但尚未处理的请求（请优先继续完成）：")
+        lines.append(user_prompt)
+    if transcript_path:
+        lines.append("")
+        lines.append(f"旧会话完整记录（需要核对细节时可读取）：{transcript_path}")
     return "\n".join(lines)
 
 
@@ -811,7 +903,7 @@ def _launch_background(cwd_path: Path, prompt: str, failover_cfg: dict, home: Pa
         return {"status": "failed", "mode": "background", "error": str(exc), "log": str(log_path)}
 
 
-def _launch_terminal(cwd_path: Path, prompt: str, failover_cfg: dict, home: Path) -> dict:
+def _launch_terminal(cwd_path: Path, prompt: str, failover_cfg: dict, home: Path, instruction: str | None = None) -> dict:
     log_dir = state_dir(home) / "failover"
     log_dir.mkdir(parents=True, exist_ok=True)
     stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -821,7 +913,8 @@ def _launch_terminal(cwd_path: Path, prompt: str, failover_cfg: dict, home: Path
     log_path = log_dir / f"terminal-{token}.log"
     try:
         prompt_path.write_text(prompt, encoding="utf-8")
-        instruction = f"你是接手上一个 agent 的 Claude 会话。请先读取 {prompt_path}（完整交接指令），然后按其中内容继续工作。"
+        if instruction is None:
+            instruction = build_direct_instruction(cwd_path, source="上一个 agent", target_label="Claude Code")
         template = failover_cfg.get("command") or DEFAULT_QUOTA["failover"]["command"]
         claude_args = _fill_command(template, instruction, home)
         lines = [
@@ -922,7 +1015,7 @@ Start-Sleep -Milliseconds 250
 """
 
 
-def _launch_vscode(cwd_path: Path, prompt: str, failover_cfg: dict, home: Path) -> dict:
+def _launch_vscode(cwd_path: Path, prompt: str, failover_cfg: dict, home: Path, instruction: str | None = None) -> dict:
     log_dir = state_dir(home) / "failover"
     log_dir.mkdir(parents=True, exist_ok=True)
     stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -933,7 +1026,8 @@ def _launch_vscode(cwd_path: Path, prompt: str, failover_cfg: dict, home: Path) 
     submit_path = log_dir / f"submit-{token}.ps1"
     try:
         prompt_path.write_text(prompt, encoding="utf-8")
-        instruction = f"你是接手上一个 agent 的 Claude 会话。请先读取 {prompt_path}（完整交接指令），然后按其中内容继续工作。"
+        if instruction is None:
+            instruction = build_direct_instruction(cwd_path, source="上一个 agent", target_label="Claude Code")
         title = cwd_path.name
         focus_template = failover_cfg.get("vscode_focus_command") or DEFAULT_QUOTA["failover"]["vscode_focus_command"]
         uri_template = failover_cfg.get("vscode_uri_template") or DEFAULT_QUOTA["failover"]["vscode_uri_template"]
@@ -1099,19 +1193,37 @@ def _launch_vscode(cwd_path: Path, prompt: str, failover_cfg: dict, home: Path) 
         }
 
 
-def launch_claude_failover(cwd, prompt: str, failover_cfg: dict, home: Path, origin: str | None = None) -> dict:
+def launch_claude_failover(
+    cwd,
+    prompt: str,
+    failover_cfg: dict,
+    home: Path,
+    origin: str | None = None,
+    instruction: str | None = None,
+    source: str | None = None,
+    user_prompt: str | None = None,
+    transcript_path: str | None = None,
+) -> dict:
     cwd_path = Path(cwd) if cwd and Path(cwd).is_dir() else home
     mode = str(failover_cfg.get("mode") or "auto").strip().lower()
     origin = (origin or "terminal").lower()
     if mode == "auto":
         mode = "vscode" if origin == "vscode" else "terminal"
+    if instruction is None:
+        instruction = build_direct_instruction(
+            cwd_path,
+            source=source,
+            target_label="Claude Code",
+            user_prompt=user_prompt,
+            transcript_path=transcript_path,
+        )
     result: dict
     if mode == "background":
         result = _launch_background(cwd_path, prompt, failover_cfg, home)
     elif mode == "terminal":
-        result = _launch_terminal(cwd_path, prompt, failover_cfg, home)
+        result = _launch_terminal(cwd_path, prompt, failover_cfg, home, instruction=instruction)
     elif mode == "vscode":
-        result = _launch_vscode(cwd_path, prompt, failover_cfg, home)
+        result = _launch_vscode(cwd_path, prompt, failover_cfg, home, instruction=instruction)
     else:
         result = {"status": "failed", "error": f"unknown failover mode: {mode}"}
     result["origin"] = origin
@@ -1283,8 +1395,21 @@ def watch_once(home: Path | None = None, dry_run: bool = False, now: float | Non
         return payload
 
     actions: list[dict] = []
-    root = proj_root if proj_root is not None else paths.brain_root()
-    scope = "project" if proj_root is not None else "global"
+    marker_cwd = Path(str(marker.get("cwd") or paths.brain_root()))
+    has_local_state = (marker_cwd / ".context" / "PROJECT_STATE.md").is_file()
+    is_brain = is_brain_repo_path(marker_cwd)
+    if proj_root is not None:
+        root = proj_root
+        scope = "project"
+        write_handoff = True
+    elif has_local_state or is_brain:
+        root = paths.brain_root()
+        scope = "global"
+        write_handoff = True
+    else:
+        root = paths.brain_root()
+        scope = "fallback"
+        write_handoff = False
     pct = fmt_pct(remaining)
     auto_did = (
         f"(auto) 会话因额度耗尽中断：{agent} 剩余 {pct}（触发阈值 {exhausted_below:g}%）；"
@@ -1293,24 +1418,27 @@ def watch_once(home: Path | None = None, dry_run: bool = False, now: float | Non
     handoff_action = {
         "type": "handoff",
         "scope": scope,
-        "path": str(root / ".context" / "PROJECT_STATE.md"),
+        "path": str(root / ".context" / "PROJECT_STATE.md") if write_handoff else None,
         "ok": True,
     }
     if not dry_run:
-        try:
-            result = context.record_handoff(
-                root,
-                agent=agent,
-                did=auto_did,
-                next_action="读取 PROJECT_STATE.md 的 Next actions 继续；额度重置后可继续原会话",
-                blocker=f"quota exhausted: {agent} remaining {pct} (auto)",
-            )
-            handoff_action["path"] = result["path"]
-            handoff_action["date"] = result["date"]
-        except (OSError, ValueError) as exc:
-            handoff_action["ok"] = False
-            handoff_action["error"] = str(exc)
-            payload["ok"] = False
+        if write_handoff:
+            try:
+                result = context.record_handoff(
+                    root,
+                    agent=agent,
+                    did=auto_did,
+                    next_action="读取 PROJECT_STATE.md 的 Next actions 继续；额度重置后可继续原会话",
+                    blocker=f"quota exhausted: {agent} remaining {pct} (auto)",
+                )
+                handoff_action["path"] = result["path"]
+                handoff_action["date"] = result["date"]
+            except (OSError, ValueError) as exc:
+                handoff_action["ok"] = False
+                handoff_action["error"] = str(exc)
+                payload["ok"] = False
+        else:
+            handoff_action["skipped"] = "no project .context/PROJECT_STATE.md; empty template fallback"
     actions.append(handoff_action)
 
     failover_cfg = qcfg.get("failover") or {}
@@ -1346,7 +1474,10 @@ def watch_once(home: Path | None = None, dry_run: bool = False, now: float | Non
                 })
             else:
                 base_dir = proj_root if proj_root is not None else Path(marker.get("cwd") or ".")
-                prompt = build_resume_prompt(proj_root, agent, home=home, marker=marker)
+                prompt_root = proj_root
+                if prompt_root is None and (has_local_state or is_brain):
+                    prompt_root = paths.brain_root() if is_brain else marker_cwd
+                prompt = build_resume_prompt(prompt_root, agent, home=home, marker=marker)
                 if dry_run:
                     actions.append({
                         "type": "failover",
@@ -1358,7 +1489,15 @@ def watch_once(home: Path | None = None, dry_run: bool = False, now: float | Non
                         "prompt_chars": len(prompt),
                     })
                 else:
-                    launch = launch_claude_failover(base_dir, prompt, failover_cfg, home, origin=str(marker.get("origin") or "terminal"))
+                    launch = launch_claude_failover(
+                        base_dir,
+                        prompt,
+                        failover_cfg,
+                        home,
+                        origin=str(marker.get("origin") or "terminal"),
+                        source=agent,
+                        transcript_path=marker.get("transcript_path"),
+                    )
                     action = {"type": "failover", "target": "claude"}
                     action.update(launch)
                     actions.append(action)

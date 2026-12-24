@@ -311,6 +311,7 @@ def build_switch_prompt(
     user_prompt: str | None = None,
     context_tokens: int | None = None,
     threshold: float | None = None,
+    cwd_path: Path | None = None,
 ) -> str:
     brain = paths.brain_root()
     source = from_agent or (marker or {}).get("agent") or "上一个 agent"
@@ -332,43 +333,62 @@ def build_switch_prompt(
     if old_transcript:
         lines.append(f"旧会话完整记录（需要核对细节时可读取）：{old_transcript}")
     lines.append("")
-    lines.append("请先按全局契约读取：")
-    lines.append(f"- {brain}/AGENTS.md（全局准则）")
+    state_root = None
     if project_root is not None:
-        root = Path(project_root)
+        state_root = Path(project_root)
+    elif cwd_path is not None and (Path(cwd_path) / ".context" / "PROJECT_STATE.md").is_file():
+        state_root = Path(cwd_path)
+    seen: set[str] = set()
+
+    def add(path: Path, label: str) -> None:
+        try:
+            if not Path(path).is_file():
+                return
+            key = str(Path(path).resolve())
+        except OSError:
+            return
+        if key in seen:
+            return
+        seen.add(key)
+        lines.append(f"- {path}（{label}）")
+
+    if state_root is not None:
+        root = state_root
         summary = context.summarize_state(root)
-        lines.extend([
-            f"- {brain}/.context/PROJECT_STATE.md（全局交接）",
-            f"- {root}/.context/PROJECT_STATE.md（本项目交接）",
-            f"- {root}/.context/DECISIONS.md（项目决策）",
-            f"- {root}/.context/LESSONS.md（项目教训）",
-        ])
+        lines.append("全局契约与跨项目规则始终生效；项目交接以本项目 .context 为准：")
+        for p, label in quota.global_rule_lines(brain):
+            add(p, label)
+        add(root / ".context" / "PROJECT_STATE.md", "本项目交接，先读这个")
+        add(root / ".context" / "PLAN.md", "项目计划")
+        add(root / ".context" / "DECISIONS.md", "项目决策")
+        add(root / ".context" / "LESSONS.md", "项目教训")
+        if summary.get("focus"):
+            lines.append(f"当前焦点：{summary['focus']}")
+        acts = summary.get("next_actions") or []
+        if acts:
+            lines.append("Next actions：")
+            lines.extend(f"{i}. {a}" for i, a in enumerate(acts, 1))
+        blockers = summary.get("blockers") or []
+        if blockers:
+            lines.append("已知阻塞：" + "；".join(blockers))
+        state_path = root / ".context" / "PROJECT_STATE.md"
+        try:
+            state_text = state_path.read_text(encoding="utf-8")
+            idx = state_text.rfind("\n### ")
+            if idx >= 0:
+                lines.append("最近一次交接：")
+                lines.extend(state_text[idx + 1:].strip().splitlines())
+        except OSError:
+            if summary.get("last_session"):
+                lines.append(f"最近交接：{summary['last_session']}")
     else:
-        summary = context.summarize_state(brain)
-        lines.extend([
-            f"- {brain}/.context/PROJECT_STATE.md",
-            f"- {brain}/.context/DECISIONS.md",
-            f"- {brain}/.context/LESSONS.md",
-        ])
-    if summary.get("focus"):
-        lines.append(f"当前焦点：{summary['focus']}")
-    acts = summary.get("next_actions") or []
-    if acts:
-        lines.append("Next actions：")
-        lines.extend(f"{i}. {a}" for i, a in enumerate(acts, 1))
-    blockers = summary.get("blockers") or []
-    if blockers:
-        lines.append("已知阻塞：" + "；".join(blockers))
-    state_path = (Path(project_root) / ".context" / "PROJECT_STATE.md") if project_root is not None else (brain / ".context" / "PROJECT_STATE.md")
-    try:
-        state_text = state_path.read_text(encoding="utf-8")
-        idx = state_text.rfind("\n### ")
-        if idx >= 0:
-            lines.append("最近一次交接：")
-            lines.extend(state_text[idx + 1:].strip().splitlines())
-    except OSError:
-        if summary.get("last_session"):
-            lines.append(f"最近交接：{summary['last_session']}")
+        lines.append("全局契约始终生效；当前目录没有项目级 .context/PROJECT_STATE.md，使用空模板兜底（不把全局仓库状态当项目交接）：")
+        for p, label in quota.global_rule_lines(brain):
+            add(p, label)
+        lines.append("空模板兜底（无项目交接）：")
+        lines.append("- Current focus: （未设置）")
+        lines.append("- Next actions: 从用户当前请求开始；如需长期协作，请在项目根运行 `brain init` 建立项目级 `.context/`。")
+        lines.append("- Blockers: None.")
     if user_prompt:
         lines.append("")
         lines.append("旧会话里用户刚提交但尚未处理的请求（请优先继续完成它）：")
@@ -399,6 +419,7 @@ def _launch_terminal_agent(
     switch_cfg: dict,
     home: Path,
     origin: str | None = None,
+    instruction: str | None = None,
 ) -> dict:
     log_dir = quota.state_dir(home) / "switch"
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -409,10 +430,10 @@ def _launch_terminal_agent(
     log_path = log_dir / f"switch-{token}.log"
     try:
         label = agent_label(agent)
-        instruction = (
-            f"你是接手上一个 agent 的 {label} 会话。"
-            f"请先读取 {prompt_path}（完整交接指令），然后按其中内容继续工作。"
-        )
+        if instruction is None:
+            instruction = quota.build_direct_instruction(
+                cwd_path, source="上一个 agent", target_label=label
+            )
         commands = switch_cfg.get("commands") if isinstance(switch_cfg.get("commands"), dict) else {}
         template = commands.get(agent) or quota.DEFAULT_SWITCH["commands"].get(agent)
         if not template:
@@ -542,35 +563,67 @@ def switch_session(
         next_default = "读取 PROJECT_STATE.md 与最近交接，继续未完成的任务（新会话）。"
         blocker_default = blocker
 
-    scope = "project" if proj_root is not None else "global"
-    handoff_root = Path(proj_root) if proj_root is not None else paths.brain_root()
+    has_local_state = (base_dir / ".context" / "PROJECT_STATE.md").is_file()
+    is_brain = quota.is_brain_repo_path(base_dir)
+    if proj_root is not None:
+        scope = "project"
+        handoff_root = Path(proj_root)
+        write_handoff = True
+    elif has_local_state or is_brain:
+        scope = "global"
+        handoff_root = paths.brain_root()
+        write_handoff = True
+    else:
+        scope = "fallback"
+        handoff_root = None
+        write_handoff = False
     handoff_result = None
     if not dry_run:
-        handoff_result = context.record_handoff(
-            handoff_root,
-            agent=source,
-            did=did or did_default,
-            next_action=next_action if next_action is not None else next_default,
-            blocker=blocker_default,
-            focus=focus,
-        )
-        handoff_result["scope"] = scope
-        if proj_root is not None:
-            handoff_result["project"] = str(proj_root)
+        if write_handoff:
+            handoff_result = context.record_handoff(
+                handoff_root,
+                agent=source,
+                did=did or did_default,
+                next_action=next_action if next_action is not None else next_default,
+                blocker=blocker_default,
+                focus=focus,
+            )
+            handoff_result["scope"] = scope
+            if proj_root is not None:
+                handoff_result["project"] = str(proj_root)
+        else:
+            handoff_result = {
+                "ok": True,
+                "skipped": True,
+                "scope": "fallback",
+                "reason": "no project .context/PROJECT_STATE.md; empty template fallback",
+            }
     prompt = build_switch_prompt(
         proj_root, source, target, home=home, marker=marker, reason=reason_key,
         user_prompt=user_prompt, context_tokens=context_tokens, threshold=threshold,
+        cwd_path=base_dir,
     )
 
+    instruction = quota.build_direct_instruction(
+        base_dir,
+        source=source,
+        target_label=agent_label(target),
+        user_prompt=user_prompt,
+        transcript_path=(marker or {}).get("transcript_path") if isinstance(marker, dict) else None,
+    )
     launch = None
     status = "dry-run"
     ok = True
     if not dry_run:
         if target == "claude":
             failover_cfg = qcfg.get("failover") or {}
-            launch = quota.launch_claude_failover(base_dir, prompt, failover_cfg, home, origin=origin_val)
+            launch = quota.launch_claude_failover(
+                base_dir, prompt, failover_cfg, home, origin=origin_val, instruction=instruction
+            )
         else:
-            launch = _launch_terminal_agent(base_dir, prompt, target, switch_cfg, home, origin=origin_val)
+            launch = _launch_terminal_agent(
+                base_dir, prompt, target, switch_cfg, home, origin=origin_val, instruction=instruction
+            )
         status = "switched" if launch.get("status") == "launched" else "failed"
         ok = status == "switched"
 

@@ -37,15 +37,32 @@ def _append(path: Path, entry: str) -> None:
     path.write_text(text + entry.rstrip("\n") + "\n", encoding="utf-8")
 
 
-DEFAULT_STATE = """# PROJECT_STATE.md — allen-agent-brain
+EMPTY_STATE_TEMPLATE = """# PROJECT_STATE.md — 空模板兜底
 
 **Last updated:** {date}
 **Owner:** project maintainers
+**Current phase:** Active
+**Current focus:** （未设置）
 
-This file is the shared handoff state across agents.
+> 空模板兜底：没有找到项目级 `.context/PROJECT_STATE.md`。这不是全局仓库状态，也不是已存在项目的交接。
+
+## Next actions
+
+1. （空）从用户当前请求开始；如需长期协作，请在项目根运行 `brain init` 建立项目级 `.context/`。
+
+## Blockers & open questions
+
+- None.
 
 ## Session log
 """
+
+DEFAULT_STATE = EMPTY_STATE_TEMPLATE
+
+
+def empty_state_text(date: str | None = None) -> str:
+    """Return the empty fallback handoff template (never the global brain repo's own state)."""
+    return EMPTY_STATE_TEMPLATE.format(date=date or _today())
 
 
 def _section_lines(text: str, heading: str) -> list[str] | None:
@@ -81,7 +98,7 @@ def record_handoff(
     did = _collapse(did)
     date = date or _today()
     path = Path(brain_root) / ".context" / "PROJECT_STATE.md"
-    text = _read(path) or DEFAULT_STATE.format(date=date)
+    text = _read(path) or empty_state_text(date)
 
     if re.search(r"^\*\*Last updated:\*\*.*$", text, flags=re.M):
         text = re.sub(

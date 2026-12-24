@@ -21,12 +21,13 @@
 
 ## 2. Context Cascade（读取顺序）
 
-开始任何任务前，按顺序读完（路径都在 brain 仓库里，不在当前项目目录里）：
+开始任何任务前，**全局契约与跨项目规则始终生效**，先读：
 
-1. `~/.agents/brain/.context/PROJECT_STATE.md` — 当前阶段、焦点、阻塞、下一步、上次交接（每次会话都可能变，必须重读）
-2. `~/.agents/brain/.context/ARCHITECTURE.md` — 系统结构、模块边界、agent harness 路径表
-3. `~/.agents/brain/.context/DECISIONS.md` — 已锁定的决策（append-only；不要重新争论，除非用户明确要求重新开启）
-4. `~/.agents/brain/.context/LESSONS.md` — 从纠正中沉淀的规则（read at session start）
+1. `~/.agents/brain/AGENTS.md` — 全局操作契约（唯一准则来源）
+2. `~/.agents/brain/.context/DECISIONS.md` — 全局跨项目决策（append-only；不要重新争论，除非用户明确要求重新开启）
+3. `~/.agents/brain/.context/LESSONS.md` — 全局跨项目教训
+4. 需要系统结构、模块边界、harness 路径表时读 `~/.agents/brain/.context/ARCHITECTURE.md`
+5. `~/.agents/brain/.context/PROJECT_STATE.md` 只记录 `allen-agent-brain` 仓库自身的状态/交接，**不作为项目交接读取**；仅在本仓库自身或全局 fallback 时使用
 
 按需加载：
 
@@ -35,15 +36,15 @@
 
 ### 项目级 `.context/`（用 `brain init` 建立，推荐每个活跃项目都有）
 
-全局 brain 放**跨项目共享**的准则、决策、教训与 skills；项目自己的 `.context/` 放**该项目独有**的交接状态、决策、教训。开始任务前也读项目根（若存在）：
+全局 brain 放**跨项目共享**的准则、决策、教训与 skills；项目自己的 `.context/` 放**该项目独有**的交接状态、决策、教训。开始任务前先读项目根（若存在）：
 
 1. 项目 `AGENTS.md` — 项目特有规则（构建/测试/目录约定）；只补充本契约，不能放宽护栏
-2. `.context/PROJECT_STATE.md` — 本项目交接状态（最先读、最常变）
+2. `.context/PROJECT_STATE.md` — 本项目交接状态（**项目任务以它为主，最先读、最常变**；不要读全局 brain 的 `PROJECT_STATE.md` 代替）
 3. `.context/PLAN.md` — 本项目待实施/待确认/已完成的多步骤计划与 checkbox（有就按它推进，完成后勾选并同步交接）
 4. `.context/DECISIONS.md` — 本项目已锁定决策
 5. `.context/LESSONS.md` — 本项目教训
 
-没有项目级 `.context/` 的项目照常只看全局；不要在项目里放一份全局契约的副本。
+没有项目级 `.context/` 的目录：使用 `brain/context.py` 的 `EMPTY_STATE_TEMPLATE` 空模板兜底（不把全局 `PROJECT_STATE.md` 当项目交接）；需要长期协作时先在该项目运行 `brain init`。不要在项目里放一份全局契约的副本。
 
 ## 3. 绝对护栏（不可绕过）
 
