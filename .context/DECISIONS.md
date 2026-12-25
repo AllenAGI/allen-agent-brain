@@ -119,3 +119,38 @@ Entry format:
 **Context:** 项目维护者 指出全局 PROJECT_STATE 是否仍有必要、且新会话提示词只突出项目交接会让人担心看不到全局准则。原实现全局 PROJECT_STATE 堆了私有项目/机器交接历史；无项目 fallback 的提示指向全局 PROJECT_STATE 冒充项目交接；prompt 只列 global AGENTS.md，没列全局 DECISIONS/LESSONS。
 **Decision:** 重写全局 allen-agent-brain/.context/PROJECT_STATE.md 为精简的仓库自身状态（仅记录 brain 仓库自身/全局事项）。context.py 新增 EMPTY_STATE_TEMPLATE 和 empty_state_text()，DEFAULT_STATE 改为空模板兜底。build_direct_instruction/build_resume_prompt/build_switch_prompt：有项目时全局 AGENTS.md + 全局 DECISIONS.md + 全局 LESSONS.md 始终在前，随后项目 .context/PROJECT_STATE.md/PLAN/DECISIONS/LESSONS，不列全局 PROJECT_STATE；无项目 .context 时使用空模板兜底（不把全局状态当项目交接）。switch_session 对未初始化目录 scope=fallback 且不写全局 handoff；watch_once 额度兜底同样不污染全局；brain 仓库自身仍写全局 state。AGENTS.md/.context/README.md/README/ARCHITECTURE/skill 同步；新增 2 项测试，57 项全过。
 **Trade-offs accepted:** 未初始化目录不持久化切换/兜底 handoff（需要长期协作先 brain init）；全局状态不再承担跨项目交接日志；项目会话仍需读全局规则 + 项目交接两处；全局 PROJECT_STATE 仍被 status/doctor 视为必需文件。
+
+## DR-016 — 终端会话经 brain agent-run 原地切换并修正 VS Code origin 误判 (2026-12-24)
+
+**Status:** Accepted
+**Context:** 项目维护者 在独立终端（非 VS Code 集成终端）启动 claude，上下文超 600k 自动切换时新会话却进了 VS Code。两个原因：detect_origin 以子串 .vscode-server 匹配进程 cmdline，而 ~/.local/bin/claude 包装器 exec 的原生二进制就在 ~/.vscode-server/extensions/... 下，导致 origin 误判为 vscode；同时原 switch 在 terminal origin 也一律通过 wt.exe 弹新 Windows Terminal 窗口，不会在当前终端原地替换。
+**Decision:** 新增 brain agent-run --agent <id> -- <cmd...>：登记 terminal/<token>.json（pid/wrapper pid/agent/cwd），环境注入 AGENT_BRAIN_TERMINAL_TOKEN 与 AGENT_BRAIN_IN_TERMINAL=1，循环运行子进程并在子进程退出后消费 relaunch/<token>.json 重新启动新 agent 命令。quota-guard 检测到有效终端包装器时在 active.json 记录 terminal_token/agent_pid；switch_session 对有效包装器优先走同终端原地切换：按 switch.commands[target] 生成命令、写 relaunch 请求、安排 0.45s 后 SIGTERM 旧 agent 进程；Claude UserPromptSubmit 在 in-terminal 模式下返回 {continue:false,stopReason:...} 而不是 block。detect_origin 改为精确匹配 extensionhost/server-main.js/bootstrap-fork --type=ptyhost/shellIntegration-*.sh/wslServer.sh/code-server 等真正 VS Code/Codex 进程标记，不再用裸 .vscode-server 子串；/usr/lib/code-server 仍用边界正则匹配。~/.local/bin/claude 改为 exec brain agent-run（已在包装器内则直接 exec 真实二进制避免嵌套）；仓库新增 contrib/launchers/README.md 说明与示例。无包装器的终端/VS Code 会话保留原 failover 路由。
+**Trade-offs accepted:** 旧包装器已启动的 claude 会话（无 terminal_token）需退出重开一次才具备原地切换；同一终端原地切换会向旧 agent 发 SIGTERM（Claude 已实测能恢复终端状态），未保存输入可能丢失；其他 agent 需各自 launcher 走 agent-run 才具备同终端切换，否则回退新窗口；relaunch 请求与 terminal 注册文件留在状态目录，异常退出可能留下对象（终端上下文检查存活 pid 后忽略）。
+
+## DR-017 — 阈值切换等当前任务结束再切；切换启动自动准备 codex/antigravity/gemini 免 trust 与免更新提示 (2026-12-24)
+
+**Status:** Accepted
+**Context:** 项目维护者 反馈：① 聊天文字切到 codex/antigravity 后新会话停在 trust / hooks review / 更新 / trust this folder 等弹窗，需要手动点；② 上下文阈值自动切换会在当前任务未结束时打断任务，要求检查任务是否结束，未结束就等结束后再切。实测 codex 0.179 启动有文件夹信任、hooks 复核（1 hook is new or changed）、更新可用（startup/update）三类阻断；agy 1.6.4 启动有 'Do you trust the contents of this project?' 并信任保存在 ~/.gemini/antigravity-cli/settings.json trustedWorkspaces；gemini 支持 --skip-trust。
+**Decision:** ① hookcfg：quota-guard 在 Claude/Codex 安装到 UserPromptSubmit + Stop，Antigravity 安装到 PreInvocation + Stop；guard 记录 active.json task_state=running（UserPromptSubmit/PreInvocation）或 finished（Stop/SessionStart）。② switch.py 新增 transcript_task_state/session_task_finished：Claude JSONL 看最后非 sidechain assistant stop_reason（end_turn=finished、tool_use 或 user tool_result=running），Codex rollout 看 event_msg task_started/task_complete，无 transcript 用 task_state。③ 阈值切换策略：PreInvocation 只记录不切换；UserPromptSubmit 若同 session 上一任务仍运行则顺延（auto_switch_deferred），否则切换并 block；Stop 任务结束时立即自动切换；watch-quota 仅在 session_task_finished 为真时切换，运行中写 context_waiting_for_task 等待，未知状态才沿用 auto_context_idle_seconds 兜底。④ 启动免弹窗：switch_session 在非 dry-run 启动前调用 prepare_agent_launch（codex 在 ~/.codex/config.toml 追加缺失的 [projects."<git根或cwd>"] trust_level="trusted"，已有段不覆盖；antigravity 将 cwd 加入 ~/.gemini/antigravity-cli/settings.json trustedWorkspaces）；DEFAULT_SWITCH 默认 codex 命令加 --dangerously-bypass-hook-trust -c check_for_update_on_startup=false，gemini 加 --skip-trust。已执行 brain hooks install 并重启 watcher 服务；65 项测试全过。
+**Trade-offs accepted:** 自动信任项目与跳过 codex hooks 复核放宽了启动前安全确认（仅本地用户自己的目录/hooks，可用自定义 switch.commands 去掉 flag）；codex hooks.json 变更后手动启动 codex（不经 brain switch）可能仍弹一次 Hooks need review；transcript 解析依赖 Claude/Codex 现有 JSONL 记录格式，升级变化时退回 task_state 或空闲兜底；PreInvocation 不再触发阈值切换，Antigravity 若 Stop hook 未加载会等不到即时切换（watcher 仍按 task_state/空闲处理）；Stop hook 触发非包装器会话时旧会话仍保留（后续消息由 duplicate 逻辑阻止继续）。
+
+## DR-018 — 简单任务路由到 Windows 桌面端 Gemini 任务模式，复杂任务保留在当前 Antigravity (2026-12-24)
+
+**Status:** Accepted
+**Context:** 项目维护者 希望在不额外购买 Gemini API 的前提下直接利用已登录的 Windows 桌面端 Gemini.exe 任务模式分担简单任务，复杂工程任务继续留在当前 Antigravity。已确认三项选项：A1 建 Skill 并写入全局决策、A2 默认新建任务等待完成并读回结果、A3 发送后自动恢复/最小化窗口。
+**Decision:** 新增 hub skill gemini-desktop-task（skills/ops/gemini-desktop-task/，经 WSL2 + PowerShell UIA 零依赖封装），并作为默认分流规则：独立查询、摘要、翻译、短文案起草、查看 Gemini 已安排任务等简单非敏感任务走 gemini-desktop send --new --wait（新建任务、确认任务模式、粘贴发送、等待读回 JSON 并自动最小化窗口）；多文件代码读写、调试、构建/测试、渲染管线、受护栏工程任务或含凭据/隐私文件的任务一律留在当前 Antigravity；Gemini.exe 未运行、超时或 UIA 失效时自动回退 Antigravity。
+**Trade-offs accepted:** 依赖 Windows 桌面端 Gemini.exe 已运行且已登录，发送与取回需短暂置顶窗口约 1 秒；受 Electron 更新影响 UIA 控件名可能变动（可用 inspect 子命令排查）；单次任务耗时取决于桌面端模型响应（实测约 35–46 秒）。
+
+## DR-019 — 收紧 gemini-desktop-task 路由门槛：仅外包中长独立任务与非改仓代码草案（取代 DR-018 中极简问答分流） (2026-12-24)
+
+**Status:** Accepted
+**Context:** DR-018 实测后复盘：经 Antigravity 中转一句话问答需要 2 轮上下文重放，反而比 Antigravity 直接回答更费额度；同时桌面端 Gemini（默认 Neon，Carbon 锁定）位于 Windows 侧，不适合直接读写 WSL 仓库或跑测试，但适合分担非涉密、只出代码草案或联网排查的工作。
+**Decision:** 在保留 DR-018 桌面端基础设施（gemini-desktop-task、默认模型 Neon、--new --wait --timeout 120、自动最小化）的基础上收紧路由口径：1) 走桌面端 Neon：中长独立联网调研/资料整合、长文案/长摘要翻译，以及非涉密且不直接改仓的代码交付物（独立脚本/单文件原型、脱敏报错联网排查、库选型/架构方案对比、测试用例清单、设计文档初稿，拿回本地审阅验证后落盘）及查看已安排任务；2) 直接由当前 Antigravity 回答：一句话极简问答（省掉中转开销）；3) 留在 Antigravity（或 brain switch 到 Claude/Codex）：所有直接读写本地仓库、多文件重构、迭代调试、构建/测试、渲染管线、受护栏 .context/ 与含凭据/隐私代码的任务。
+**Trade-offs accepted:** 不再把一句话简单问题转给桌面端，Antigravity 会承担这部分极小开销但省下 2 轮长上下文中转；桌面端产出的代码仅为草案，仍需 Antigravity 审阅与本地验证；不同账号的配额池规则不同，消费端是否完全独立仍以实测 agy usage 为准。
+
+## DR-020 — 会话切换首条指令直接附带简洁的下一步任务摘要 (2026-12-24)
+
+**Status:** Accepted
+**Context:** 项目维护者 反馈会话切换后的 prompt 只有全局规则/项目交接文件路径和‘继续未完成的任务’泛化说明，新会话需先读文件才知道下一步具体做什么，要求 prompt 直接带简单下一个 action 任务描述。
+**Decision:** build_direct_instruction 在有项目 .context/PROJECT_STATE.md 时，除文件清单外附加简洁任务摘要：当前焦点（限 200 字）、前 3 条有意义的 Next actions（单条限 240 字，过滤 <!-- fill --> 占位与空/未设置项，超出注明其余见 PROJECT_STATE.md）、最近一次有意义的交接 Next 行动（从 Session log 逆序找，跳过通用 switch 默认句‘读取 PROJECT_STATE.md 与最近交接，继续未完成的任务’，限 320 字；若与已列 actions 重复则不重复）、已知阻塞（限 320 字）；所有摘要折叠空白、超长以 … 截断。build_switch_prompt 仍保留完整交接日志，build_resume_prompt 不变。同步 README/ARCHITECTURE 并新增测试覆盖摘要内容、占位过滤、通用 switch 句跳过、截断以及原地切换启动的新会话 prompt 实测。
+**Trade-offs accepted:** prompt 比原来略长（仍控制在几百字摘要内），latest handoff Next 可能较长被截断需查 PROJECT_STATE.md 原文；Next actions 按文件静态内容读取，可能与最新 handoff 有出入，故两者都展示；过滤规则依赖固定占位/默认句文本，模板文案变更时需同步。

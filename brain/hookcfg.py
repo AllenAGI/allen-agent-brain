@@ -22,6 +22,15 @@ ANTIGRAVITY_HOOK_NAME = "agent-brain-quota-guard"
 
 UNIT_NAME = "agent-brain-quota-watch.service"
 
+# Events quota-guard must be attached to per harness. UserPromptSubmit/PreInvocation
+# record the active session and task start; Stop marks the task finished and is where
+# a threshold auto-switch waits for the current task to end.
+HOOK_EVENTS = {
+    "claude": ["UserPromptSubmit", "Stop"],
+    "codex": ["UserPromptSubmit", "Stop"],
+    "antigravity": ["PreInvocation", "Stop"],
+}
+
 
 def config_path(agent: str, home: Path) -> Path:
     if agent not in HARNESS_CONFIGS:
@@ -71,8 +80,8 @@ def _write_json(path: Path, data: dict) -> None:
     os.replace(tmp, path)
 
 
-def _matching_entries(hooks: dict, agent: str) -> bool:
-    entries = hooks.get("UserPromptSubmit")
+def _event_has_quota_hook(hooks: dict, event: str, agent: str) -> bool:
+    entries = hooks.get(event)
     if not isinstance(entries, list):
         return False
     for entry in entries:
@@ -85,8 +94,11 @@ def _matching_entries(hooks: dict, agent: str) -> bool:
     return False
 
 
-def _filter_entries(hooks: dict, agent: str):
-    entries = hooks.get("UserPromptSubmit")
+def _matching_entries(hooks: dict, agent: str) -> bool:
+    return all(_event_has_quota_hook(hooks, event, agent) for event in HOOK_EVENTS.get(agent, ["UserPromptSubmit"]))
+
+
+def _filter_event_entries(entries, agent: str):
     if not isinstance(entries, list):
         return entries, False
     kept = []
@@ -110,15 +122,29 @@ def _filter_entries(hooks: dict, agent: str):
     return kept, removed
 
 
+def _filter_entries(hooks: dict, agent: str):
+    removed_any = False
+    for event in HOOK_EVENTS.get(agent, ["UserPromptSubmit"]):
+        entries = hooks.get(event)
+        if not isinstance(entries, list):
+            continue
+        kept, removed = _filter_event_entries(entries, agent)
+        if not removed:
+            continue
+        removed_any = True
+        if kept:
+            hooks[event] = kept
+        else:
+            hooks.pop(event, None)
+    return removed_any
+
+
 def _matches_quota_command(command: str, agent: str) -> bool:
     return "quota-guard" in command and f"--agent {agent}" in command
 
 
-def _antigravity_entry_present(data: dict, agent: str = "antigravity") -> bool:
-    node = data.get(ANTIGRAVITY_HOOK_NAME)
-    if not isinstance(node, dict):
-        return False
-    entries = node.get("PreInvocation")
+def _antigravity_event_present(node: dict, event: str, agent: str = "antigravity") -> bool:
+    entries = node.get(event)
     if not isinstance(entries, list):
         return False
     for hook in entries:
@@ -128,27 +154,35 @@ def _antigravity_entry_present(data: dict, agent: str = "antigravity") -> bool:
     return False
 
 
+def _antigravity_entry_present(data: dict, agent: str = "antigravity") -> bool:
+    node = data.get(ANTIGRAVITY_HOOK_NAME)
+    if not isinstance(node, dict):
+        return False
+    return all(_antigravity_event_present(node, event, agent) for event in HOOK_EVENTS["antigravity"])
+
+
 def _antigravity_remove(data: dict, agent: str = "antigravity") -> bool:
     node = data.get(ANTIGRAVITY_HOOK_NAME)
     if not isinstance(node, dict):
         return False
-    entries = node.get("PreInvocation")
-    if not isinstance(entries, list):
-        return False
-    kept = []
     removed = False
-    for hook in entries:
-        command = str(hook.get("command", "")) if isinstance(hook, dict) else ""
-        if _matches_quota_command(command, agent):
-            removed = True
+    for event in HOOK_EVENTS["antigravity"]:
+        entries = node.get(event)
+        if not isinstance(entries, list):
             continue
-        kept.append(hook)
+        kept = []
+        for hook in entries:
+            command = str(hook.get("command", "")) if isinstance(hook, dict) else ""
+            if _matches_quota_command(command, agent):
+                removed = True
+                continue
+            kept.append(hook)
+        if kept:
+            node[event] = kept
+        else:
+            node.pop(event, None)
     if not removed:
         return False
-    if kept:
-        node["PreInvocation"] = kept
-    else:
-        node.pop("PreInvocation", None)
     if not node:
         data.pop(ANTIGRAVITY_HOOK_NAME, None)
     return True
@@ -200,11 +234,15 @@ def install_hooks(home: Path | None = None, agents: list[str] | None = None, dry
                 info["error"] = f"{ANTIGRAVITY_HOOK_NAME} must be a JSON object"
                 result["ok"] = False
                 continue
-            entries = node.get("PreInvocation")
-            if not isinstance(entries, list):
-                entries = []
-                node["PreInvocation"] = entries
-            entries.append({"type": "command", "command": info["command"], "timeout": 15})
+            # Present entries are checked before reaching here; add any missing required events.
+            for event in HOOK_EVENTS["antigravity"]:
+                if _antigravity_event_present(node, event, agent):
+                    continue
+                entries = node.get(event)
+                if not isinstance(entries, list):
+                    entries = []
+                    node[event] = entries
+                entries.append({"type": "command", "command": info["command"], "timeout": 15})
             try:
                 backup = _backup(path)
                 if backup:
@@ -234,11 +272,14 @@ def install_hooks(home: Path | None = None, agents: list[str] | None = None, dry
         hook = {"type": "command", "command": info["command"], "timeout": 15}
         if agent == "codex":
             hook["statusMessage"] = "quota guard"
-        entries = hooks.get("UserPromptSubmit")
-        if not isinstance(entries, list):
-            entries = []
-            hooks["UserPromptSubmit"] = entries
-        entries.append({"hooks": [hook]})
+        for event in HOOK_EVENTS.get(agent, ["UserPromptSubmit"]):
+            if _event_has_quota_hook(hooks, event, agent):
+                continue
+            entries = hooks.get(event)
+            if not isinstance(entries, list):
+                entries = []
+                hooks[event] = entries
+            entries.append({"hooks": [dict(hook)]})
         try:
             backup = _backup(path)
             if backup:
@@ -293,17 +334,13 @@ def uninstall_hooks(home: Path | None = None, agents: list[str] | None = None, d
         if not isinstance(hooks, dict):
             info["action"] = "absent"
             continue
-        kept, removed = _filter_entries(hooks, agent)
+        removed = _filter_entries(hooks, agent)
         if not removed:
             info["action"] = "absent"
             continue
         if dry_run:
             info["action"] = "would-remove"
             continue
-        if kept:
-            hooks["UserPromptSubmit"] = kept
-        else:
-            hooks.pop("UserPromptSubmit", None)
         try:
             backup = _backup(path)
             if backup:
@@ -328,10 +365,19 @@ def hooks_status(home: Path | None = None, agents: list[str] | None = None) -> d
             try:
                 data = _load_json(path)
                 if agent == "antigravity":
+                    node = data.get(ANTIGRAVITY_HOOK_NAME) if isinstance(data.get(ANTIGRAVITY_HOOK_NAME), dict) else {}
                     info["installed"] = _antigravity_entry_present(data)
+                    info["events"] = {
+                        event: _antigravity_event_present(node, event, agent)
+                        for event in HOOK_EVENTS["antigravity"]
+                    }
                 else:
                     hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
                     info["installed"] = _matching_entries(hooks, agent)
+                    info["events"] = {
+                        event: _event_has_quota_hook(hooks, event, agent)
+                        for event in HOOK_EVENTS.get(agent, ["UserPromptSubmit"])
+                    }
                 info["command"] = hook_command(agent, home)
             except (OSError, ValueError) as exc:
                 info["installed"] = False

@@ -11,9 +11,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
+import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -237,6 +240,268 @@ def transcript_age_seconds(marker: dict | None) -> float | None:
         return None
 
 
+# --------------------------------------------------------------------------- task state
+
+
+def _transcript_tail_records(path: Path, max_bytes: int = 1024 * 1024):
+    """Yield parsed JSON records from the tail of a JSONL transcript (newest first)."""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return
+    chunk = max(64 * 1024, min(max_bytes, 4 * 1024 * 1024))
+    offset = max(0, size - chunk)
+    try:
+        with path.open("rb") as fh:
+            if offset:
+                fh.seek(offset)
+            raw = fh.read()
+    except OSError:
+        return
+    lines = raw.decode("utf-8", errors="ignore").splitlines()
+    if offset and lines:
+        lines = lines[1:]  # first line is likely partial
+    for line in reversed(lines):
+        line = line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            record = json.loads(line)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(record, dict):
+            yield record
+
+
+def _claude_record_task_state(record: dict) -> str | None:
+    if record.get("isSidechain") is True:
+        return None
+    typ = record.get("type")
+    if typ == "result":
+        return "finished"
+    if typ == "assistant":
+        message = record.get("message")
+        if not isinstance(message, dict):
+            return None
+        content = message.get("content")
+        has_tool = False
+        has_text = False
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict):
+                    if block.get("type") == "tool_use":
+                        has_tool = True
+                    elif block.get("type") in ("text", "thinking"):
+                        has_text = True
+        elif isinstance(content, str) and content.strip():
+            has_text = True
+        stop = message.get("stop_reason")
+        if has_tool or stop == "tool_use":
+            return "running"
+        if stop in ("end_turn", "stop_sequence", "max_tokens"):
+            return "finished"
+        if stop is None and has_text:
+            return "finished"
+        return None
+    if typ == "user":
+        # A user record is either the prompt that started the turn or a tool_result
+        # waiting for the next assistant message — both mean work is in progress.
+        return "running"
+    return None
+
+
+def _codex_record_task_state(record: dict) -> str | None:
+    typ = record.get("type")
+    payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
+    if typ == "event_msg":
+        ptype = payload.get("type")
+        if ptype in ("task_complete", "turn_complete", "turn_aborted", "error"):
+            return "finished"
+        if ptype in (
+            "task_started",
+            "turn_started",
+            "user_message",
+            "agent_message",
+            "agent_reasoning",
+            "item_completed",
+            "item_started",
+        ):
+            return "running"
+    if typ == "response_item":
+        if payload.get("type") == "message" and payload.get("role") == "assistant":
+            return "running"
+    return None
+
+
+def _is_codex_transcript(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(64 * 1024).decode("utf-8", errors="ignore")
+    except OSError:
+        return False
+    return '"session_meta"' in head or '"event_msg"' in head
+
+
+def transcript_task_state(path: str | Path | None, agent: str | None = None) -> str | None:
+    """Return 'running' | 'finished' | None based on the transcript's final entries."""
+    if not path:
+        return None
+    try:
+        p = Path(path)
+        if not p.is_file():
+            return None
+    except OSError:
+        return None
+    agent_key = str(agent or "").strip().lower()
+    if agent_key == "codex":
+        parser = _codex_record_task_state
+    elif agent_key == "claude":
+        parser = _claude_record_task_state
+    else:
+        parser = _codex_record_task_state if _is_codex_transcript(p) else _claude_record_task_state
+    for record in _transcript_tail_records(p):
+        state = parser(record)
+        if state is not None:
+            return state
+    return None
+
+
+def session_task_finished(marker: dict | None) -> bool | None:
+    """True when the active session's task has finished, False while it is running, None if unknown."""
+    if not isinstance(marker, dict):
+        return None
+    state = transcript_task_state(marker.get("transcript_path"), marker.get("agent"))
+    if state is not None:
+        return state == "finished"
+    hook_state = str(marker.get("task_state") or "").strip().lower()
+    if hook_state in ("finished", "idle", "done"):
+        return True
+    if hook_state in ("running", "busy", "working"):
+        return False
+    return None
+
+
+# --------------------------------------------------------------------------- auto-trust launch prep
+
+
+def _git_repo_root(cwd_path: Path) -> Path | None:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(cwd_path), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    value = proc.stdout.strip()
+    if not value:
+        return None
+    try:
+        root = Path(value).resolve()
+    except OSError:
+        return None
+    return root
+
+
+def _write_text_atomic(path: Path, text: str, mode: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    if mode is not None:
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+    os.replace(tmp, path)
+
+
+def _codex_project_section_pattern(key: str) -> re.Pattern:
+    escaped_double = re.escape(json.dumps(key))
+    escaped_single = re.escape("'" + key.replace("'", "''") + "'")
+    return re.compile(rf"^\s*\[projects\.(?:{escaped_double}|{escaped_single})\]\s*$", re.M)
+
+
+def ensure_codex_project_trust(home: Path, cwd_path: Path) -> dict:
+    """Pre-trust the project folder so `codex` does not stop on its trust dialog."""
+    config = home / ".codex" / "config.toml"
+    key_path = _git_repo_root(cwd_path) or cwd_path.resolve()
+    key = str(key_path)
+    info: dict = {"agent": "codex", "path": str(config), "project": key, "changed": False}
+    try:
+        text = config.read_text(encoding="utf-8") if config.exists() else ""
+    except OSError as exc:
+        info["error"] = str(exc)
+        return info
+    if _codex_project_section_pattern(key).search(text):
+        info["existing"] = True
+        return info
+    block = f'[projects.{json.dumps(key)}]\ntrust_level = "trusted"\n'
+    new_text = text
+    if new_text and not new_text.endswith("\n"):
+        new_text += "\n"
+    if new_text.strip():
+        new_text += "\n"
+    new_text += block
+    try:
+        mode = config.stat().st_mode & 0o777 if config.exists() else 0o600
+        _write_text_atomic(config, new_text, mode)
+        info["changed"] = True
+        info["added"] = key
+    except OSError as exc:
+        info["error"] = str(exc)
+    return info
+
+
+def antigravity_settings_path(home: Path) -> Path:
+    return home / ".gemini" / "antigravity-cli" / "settings.json"
+
+
+def ensure_antigravity_workspace_trust(home: Path, cwd_path: Path) -> dict:
+    """Pre-trust the workspace in Antigravity CLI settings to skip its trust dialog."""
+    settings_path = antigravity_settings_path(home)
+    workspace = str(cwd_path.resolve())
+    info: dict = {"agent": "antigravity", "path": str(settings_path), "workspace": workspace, "changed": False}
+    data: dict = {}
+    if settings_path.exists():
+        try:
+            loaded = json.loads(settings_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            info["error"] = f"unreadable settings: {exc}"
+            return info
+        if not isinstance(loaded, dict):
+            info["error"] = "settings.json is not a JSON object"
+            return info
+        data = loaded
+    trusted = data.get("trustedWorkspaces")
+    if not isinstance(trusted, list):
+        trusted = []
+    if workspace in [str(x) for x in trusted if isinstance(x, str)]:
+        info["existing"] = True
+        return info
+    trusted.append(workspace)
+    data["trustedWorkspaces"] = trusted
+    try:
+        mode = settings_path.stat().st_mode & 0o777 if settings_path.exists() else 0o600
+        _write_text_atomic(settings_path, json.dumps(data, ensure_ascii=False, indent=2) + "\n", mode)
+        info["changed"] = True
+        info["added"] = workspace
+    except OSError as exc:
+        info["error"] = str(exc)
+    return info
+
+
+def prepare_agent_launch(home: Path, agent: str, cwd_path: Path) -> dict | None:
+    """Best-effort automation so a freshly launched agent enters the session without trust/update prompts."""
+    if agent == "codex":
+        return ensure_codex_project_trust(home, cwd_path)
+    if agent == "antigravity":
+        return ensure_antigravity_workspace_trust(home, cwd_path)
+    return None
+
+
 def context_threshold(switch_cfg: dict | None) -> float:
     cfg = switch_cfg or quota.DEFAULT_SWITCH
     explicit = float(cfg.get("context_switch_tokens") or 0)
@@ -296,6 +561,263 @@ def auto_switch_release(home: Path, key: str) -> None:
             quota._atomic_write_json(switch_state_file(home), state)
         except OSError:
             pass
+
+
+# --------------------------------------------------------------------------- in-terminal relaunch
+
+TERMINAL_ENV_TOKEN = "AGENT_BRAIN_TERMINAL_TOKEN"
+TERMINAL_ENV_ACTIVE = "AGENT_BRAIN_IN_TERMINAL"
+_TERMINAL_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{2,96}$")
+
+
+def terminal_dir(home: Path | None = None) -> Path:
+    return quota.state_dir(home) / "terminal"
+
+
+def relaunch_dir(home: Path | None = None) -> Path:
+    return quota.state_dir(home) / "relaunch"
+
+
+def _valid_terminal_token(token) -> bool:
+    return isinstance(token, str) and bool(_TERMINAL_TOKEN_RE.match(token))
+
+
+def terminal_registry_file(home: Path, token: str) -> Path:
+    return terminal_dir(home) / f"{token}.json"
+
+
+def relaunch_file(home: Path, token: str) -> Path:
+    return relaunch_dir(home) / f"{token}.json"
+
+
+def read_terminal_registry(home: Path, token: str) -> dict | None:
+    if not _valid_terminal_token(token):
+        return None
+    data = quota._read_json(terminal_registry_file(home, token))
+    return data if isinstance(data, dict) and data.get("token") == token else None
+
+
+def _pid_alive(pid) -> bool:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def terminal_context(home: Path, marker: dict | None = None) -> dict | None:
+    """Return the live terminal wrapper for this session, when launched through `brain agent-run`."""
+    token = marker.get("terminal_token") if isinstance(marker, dict) else None
+    if not _valid_terminal_token(token):
+        token = os.environ.get(TERMINAL_ENV_TOKEN)
+    if not _valid_terminal_token(token):
+        return None
+    reg = read_terminal_registry(home, token)
+    if not reg:
+        return None
+    pid = reg.get("pid")
+    if not _pid_alive(pid):
+        return None
+    return {
+        "token": token,
+        "pid": pid,
+        "wrapper_pid": reg.get("wrapper_pid"),
+        "agent": reg.get("agent"),
+        "cwd": reg.get("cwd"),
+    }
+
+
+def terminal_env_context(home: Path) -> dict | None:
+    token = os.environ.get(TERMINAL_ENV_TOKEN)
+    if not _valid_terminal_token(token):
+        return None
+    return terminal_context(home, {"terminal_token": token})
+
+
+def write_relaunch_request(
+    home: Path,
+    token: str,
+    agent: str,
+    cwd: Path,
+    command: list[str],
+    instruction: str,
+    reason: str | None = None,
+) -> Path:
+    path = relaunch_file(home, token)
+    quota._atomic_write_json(path, {
+        "schema": 1,
+        "token": token,
+        "agent": agent,
+        "cwd": str(cwd),
+        "command": list(command),
+        "instruction": instruction,
+        "reason": reason or "",
+        "created_at": time.time(),
+        "created_at_iso": quota._iso(),
+    })
+    return path
+
+
+def _take_relaunch_request(home: Path, token: str) -> dict | None:
+    path = relaunch_file(home, token)
+    data = quota._read_json(path)
+    try:
+        path.unlink()
+    except OSError:
+        pass
+    if not isinstance(data, dict) or data.get("token") != token:
+        return None
+    command = data.get("command")
+    if not isinstance(command, list) or not command or not all(isinstance(a, str) for a in command):
+        return None
+    return data
+
+
+def _schedule_agent_exit(pid: int, delay: float = 0.45) -> None:
+    """Ask the old interactive agent process to exit after the hook has returned."""
+    if not _pid_alive(pid) or pid == os.getpid():
+        return
+    code = f"sleep {max(0.0, float(delay)):.2f}; kill -TERM {int(pid)} 2>/dev/null || true"
+    try:
+        subprocess.Popen(
+            ["/bin/sh", "-c", code],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
+
+
+def _launch_in_terminal_agent(
+    cwd_path: Path,
+    instruction: str,
+    agent: str,
+    switch_cfg: dict,
+    home: Path,
+    term: dict,
+    reason: str | None = None,
+) -> dict:
+    commands = switch_cfg.get("commands") if isinstance(switch_cfg.get("commands"), dict) else {}
+    template = commands.get(agent) or quota.DEFAULT_SWITCH["commands"].get(agent)
+    if not template:
+        return {"status": "failed", "mode": "in-terminal", "target": agent, "error": f"no command configured for {agent}"}
+    try:
+        args = quota._fill_command(template, instruction, home)
+    except ValueError as exc:
+        return {"status": "failed", "mode": "in-terminal", "target": agent, "error": str(exc)}
+    cmd0 = args[0]
+    if not (Path(cmd0).exists() if os.path.isabs(cmd0) else shutil.which(cmd0)):
+        return {"status": "failed", "mode": "in-terminal", "target": agent, "error": f"agent CLI not found: {cmd0}"}
+    token = term["token"]
+    try:
+        rel_path = write_relaunch_request(home, token, agent, cwd_path, args, instruction, reason=reason)
+    except OSError as exc:
+        return {"status": "failed", "mode": "in-terminal", "target": agent, "error": str(exc)}
+    delay = float(switch_cfg.get("in_terminal_kill_delay_seconds", 0.45))
+    _schedule_agent_exit(int(term["pid"]), delay=delay)
+    return {
+        "status": "launched",
+        "mode": "in-terminal",
+        "target": agent,
+        "terminal_token": token,
+        "pid": term.get("wrapper_pid") or term.get("pid"),
+        "agent_pid": term.get("pid"),
+        "relaunch_file": str(rel_path),
+        "cwd": str(cwd_path),
+    }
+
+
+def _format_exit_code(returncode: int) -> int:
+    return 128 - returncode if returncode < 0 else returncode
+
+
+def run_agent_terminal(agent: str, command: list[str], home: Path | None = None) -> int:
+    """Run an agent CLI under a small loop that can swap to a new session in the same terminal."""
+    home = home or paths.user_home()
+    norm = normalize_agent(agent)
+    if norm is None:
+        raise ValueError(f"unknown agent '{agent}'")
+    cmd = [str(a) for a in (command or [])]
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        raise ValueError("agent-run requires a command after --")
+    if not (Path(cmd[0]).exists() if os.path.isabs(cmd[0]) else shutil.which(cmd[0])):
+        print(f"brain agent-run: command not found: {cmd[0]}", file=sys.stderr)
+        return 127
+    token = f"{int(time.time())}-{os.getpid()}-{secrets.token_hex(4)}"
+    reg_path = terminal_registry_file(home, token)
+    current_agent = norm
+    current_cmd = cmd
+    current_cwd = Path.cwd()
+    env = os.environ.copy()
+    env[TERMINAL_ENV_TOKEN] = token
+    env[TERMINAL_ENV_ACTIVE] = "1"
+    env["AGENT_BRAIN_TERMINAL_AGENT"] = current_agent
+    old_int = signal.getsignal(signal.SIGINT)
+    old_quit = signal.getsignal(signal.SIGQUIT)
+    signal.signal(signal.SIGINT, lambda *_: None)
+    signal.signal(signal.SIGQUIT, lambda *_: None)
+    exit_code = 0
+    try:
+        while True:
+            env["AGENT_BRAIN_TERMINAL_AGENT"] = current_agent
+            try:
+                proc = subprocess.Popen(current_cmd, cwd=str(current_cwd), env=env)
+            except OSError as exc:
+                print(f"brain agent-run: failed to launch {current_cmd[0]}: {exc}", file=sys.stderr)
+                exit_code = 127
+                break
+            try:
+                quota._atomic_write_json(reg_path, {
+                    "schema": 1,
+                    "token": token,
+                    "agent": current_agent,
+                    "pid": proc.pid,
+                    "wrapper_pid": os.getpid(),
+                    "cwd": str(current_cwd),
+                    "updated_at": time.time(),
+                    "updated_at_iso": quota._iso(),
+                })
+            except OSError:
+                pass
+            rc = proc.wait()
+            request = _take_relaunch_request(home, token)
+            if request:
+                next_cmd = request.get("command")
+                next_cwd = Path(str(request.get("cwd") or current_cwd))
+                try:
+                    next_agent = normalize_agent(str(request.get("agent") or current_agent)) or current_agent
+                except ValueError:
+                    next_agent = current_agent
+                if isinstance(next_cmd, list) and next_cmd and all(isinstance(a, str) for a in next_cmd):
+                    current_cmd = next_cmd
+                    if next_cwd.is_dir():
+                        current_cwd = next_cwd
+                    current_agent = next_agent
+                    try:
+                        quota._log(home, "switch", f"in_terminal relaunch agent={current_agent} cwd={current_cwd} token={token}")
+                    except OSError:
+                        pass
+                    continue
+            exit_code = _format_exit_code(rc)
+            break
+    finally:
+        try:
+            reg_path.unlink()
+        except OSError:
+            pass
+        signal.signal(signal.SIGINT, old_int)
+        signal.signal(signal.SIGQUIT, old_quit)
+    return exit_code
 
 
 # --------------------------------------------------------------------------- prompt/handoff/launch
@@ -612,10 +1134,22 @@ def switch_session(
         transcript_path=(marker or {}).get("transcript_path") if isinstance(marker, dict) else None,
     )
     launch = None
+    prepared = None
     status = "dry-run"
     ok = True
     if not dry_run:
-        if target == "claude":
+        prepared = prepare_agent_launch(home, target, base_dir)
+        if prepared and prepared.get("error"):
+            try:
+                quota._log(home, "switch", f"launch prep warning agent={target} err={prepared['error']}")
+            except OSError:
+                pass
+        term_ctx = terminal_context(home, marker)
+        if term_ctx is not None:
+            launch = _launch_in_terminal_agent(
+                base_dir, instruction, target, switch_cfg, home, term_ctx, reason=reason_key,
+            )
+        elif target == "claude":
             failover_cfg = qcfg.get("failover") or {}
             launch = quota.launch_claude_failover(
                 base_dir, prompt, failover_cfg, home, origin=origin_val, instruction=instruction
@@ -645,6 +1179,8 @@ def switch_session(
         "handoff": handoff_result,
         "launch": launch,
     }
+    if prepared is not None:
+        result["prepared"] = prepared
     if launch and launch.get("status") != "launched":
         result["error"] = launch.get("error") or "launch failed"
     if dry_run:

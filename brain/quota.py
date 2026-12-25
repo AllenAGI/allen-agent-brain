@@ -6,6 +6,7 @@ import copy
 import datetime as _dt
 import json
 import os
+import re
 import select
 import shlex
 import shutil
@@ -63,9 +64,15 @@ DEFAULT_SWITCH = {
     "auto_context_idle_seconds": 5,
     "commands": {
         "claude": ["claude", "{prompt}"],
-        "codex": ["codex", "{prompt}"],
+        "codex": [
+            "codex",
+            "--dangerously-bypass-hook-trust",
+            "-c",
+            "check_for_update_on_startup=false",
+            "{prompt}",
+        ],
         "antigravity": ["agy", "-i", "{prompt}"],
-        "gemini": ["gemini", "-i", "{prompt}"],
+        "gemini": ["gemini", "--skip-trust", "-i", "{prompt}"],
         "qwen": ["qwen", "-i", "{prompt}"],
     },
     "terminal_command": [
@@ -346,6 +353,26 @@ def fmt_pct(value: float) -> str:
 # --------------------------------------------------------------------------- origin detection
 
 
+_VSCODE_CMDLINE_MARKERS = (
+    "extensionhost", "server-main.js", "bootstrap-fork --type=ptyhost",
+    "shellintegration-bash.sh", "shellintegration-zsh.sh", "shellintegration-fish.sh",
+    "wslserver.sh", "microsoft vs code", "visual studio code", "vscode-remote",
+)
+_CODE_SERVER_RE = re.compile(r"(?:^|[/\s])code-server(?:[/\s]|$)")
+
+
+def _cmdline_is_vscode(cmdline: str) -> bool:
+    """True only for VS Code server/extension-host/terminal-integration processes.
+
+    Not for an agent CLI binary that merely lives under ~/.vscode-server/extensions/...
+    (e.g. the ~/.local/bin/claude wrapper execs that native binary in a plain terminal).
+    """
+    low = cmdline.lower()
+    if any(mark in low for mark in _VSCODE_CMDLINE_MARKERS):
+        return True
+    return bool(_CODE_SERVER_RE.search(low))
+
+
 def detect_origin() -> str:
     """Return 'vscode' when this process descends from a VS Code server/extension host, else 'terminal'."""
     pid = os.getpid()
@@ -356,7 +383,7 @@ def detect_origin() -> str:
         ppid = 0
         try:
             raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-            cmdline = raw.replace(b"\x00", b" ").decode("utf-8", "replace").lower()
+            cmdline = raw.replace(b"\x00", b" ").decode("utf-8", "replace")
         except OSError:
             pass
         try:
@@ -365,10 +392,7 @@ def detect_origin() -> str:
             ppid = int(after[1])
         except (OSError, ValueError, IndexError):
             break
-        if any(mark in cmdline for mark in (
-            ".vscode-server", "vscode-server", "extensionhost", "code-server",
-            "microsoft vs code", "visual studio code",
-        )):
+        if _cmdline_is_vscode(cmdline):
             return "vscode"
         pid = ppid
     return "terminal"
@@ -447,6 +471,14 @@ def _switch_hook_output(event: str, message: str, block: bool = False) -> dict:
     }
 
 
+def _switch_block_output(agent: str, event: str, message: str, switch_res: dict | None) -> dict:
+    launch = (switch_res or {}).get("launch") or {}
+    if launch.get("mode") == "in-terminal" and agent == "claude" and event == "UserPromptSubmit":
+        # Stop processing this prompt in the old Claude process; the wrapper relaunches in the same terminal.
+        return {"continue": False, "stopReason": message}
+    return _switch_hook_output(event, message, block=True)
+
+
 def guard(
     agent: str,
     home: Path | None = None,
@@ -493,6 +525,36 @@ def guard(
         except Exception:
             context_tokens = None
 
+    event_key = str(event).strip().lower()
+    is_stop = event_key == "stop"
+    is_preinvocation = event_key == "preinvocation"
+    is_user_prompt = event_key == "userpromptsubmit"
+    is_session_start = event_key == "sessionstart"
+
+    # Was the previous task in this session still running when a new event arrived?
+    prev_task_running = False
+    if switch_mod is not None and not is_stop and not dry_run:
+        try:
+            prev_marker = read_active(home)
+        except Exception:
+            prev_marker = None
+        if isinstance(prev_marker, dict):
+            same_session = True
+            if session_id and prev_marker.get("session_id"):
+                same_session = str(prev_marker.get("session_id")) == str(session_id)
+            elif transcript and prev_marker.get("transcript_path"):
+                same_session = str(prev_marker.get("transcript_path")) == str(transcript)
+            age = ts - float(prev_marker.get("updated_at") or 0)
+            if same_session and 0 <= age < 3 * 3600:
+                prev_task_running = switch_mod.session_task_finished(prev_marker) is False
+
+    if is_stop or is_session_start:
+        task_state = "finished"
+    elif is_user_prompt or is_preinvocation:
+        task_state = "running"
+    else:
+        task_state = None
+
     marker = {
         "agent": agent,
         "event": event,
@@ -504,8 +566,19 @@ def guard(
         "updated_at": ts,
         "updated_at_iso": _iso(ts),
     }
+    if task_state:
+        marker["task_state"] = task_state
+        marker["task_state_at"] = ts
     if context_tokens is not None:
         marker["context_tokens"] = context_tokens
+    if switch_mod is not None:
+        try:
+            term = switch_mod.terminal_env_context(home)
+        except Exception:
+            term = None
+        if term:
+            marker["terminal_token"] = term["token"]
+            marker["agent_pid"] = term["pid"]
     if not dry_run:
         try:
             write_active(home, marker)
@@ -523,6 +596,9 @@ def guard(
         "origin": origin,
         "context_tokens": context_tokens,
     }
+    if is_stop and agent == "antigravity":
+        # Antigravity StopHookResult: "continue" blocks the stop; any other decision allows it.
+        result["hook_output"] = {"decision": "allow", "reason": ""}
     try:
         cfg = load_config(home)
     except (OSError, ValueError) as exc:
@@ -561,7 +637,7 @@ def guard(
                     msg = f"将切换会话：{agent} → {switch_res.get('target') or target}（dry-run）。"
                     result["hook_output"] = _switch_hook_output(event, msg, block=False)
                 else:
-                    result["hook_output"] = _switch_hook_output(event, msg, block=True)
+                    result["hook_output"] = _switch_block_output(agent, event, msg, switch_res)
                     if not dry_run:
                         try:
                             _log(home, "switch", f"chat_text {agent}->{switch_res.get('target')} status={switch_res.get('status')} project={marker['project']}")
@@ -579,72 +655,103 @@ def guard(
             if threshold > 0 and context_tokens >= threshold:
                 session_src = marker.get("session_id") or marker.get("transcript_path") or marker.get("cwd") or "-"
                 key = f"{agent}|{marker.get('project') or ''}|{session_src}"
-                detail = {
-                    "agent": agent,
-                    "project": marker.get("project"),
-                    "session_id": marker.get("session_id"),
-                    "context_tokens": context_tokens,
-                    "threshold": threshold,
-                    "at": _iso(ts),
-                }
                 info = switch_mod.auto_switch_info(home, key)
-                claimed = switch_mod.auto_switch_claim(home, key, detail, dry_run=dry_run)
-                if claimed:
-                    try:
-                        switch_res = switch_mod.switch_session(
-                            home=home,
-                            to_agent=agent,
-                            from_agent=agent,
-                            cwd=cwd_path,
-                            project_root=project_root,
-                            marker=marker,
-                            reason="auto_context",
-                            user_prompt=prompt_text or None,
-                            dry_run=dry_run,
-                            config=cfg,
-                            context_tokens=context_tokens,
-                            threshold=threshold,
-                        )
-                    except Exception as exc:
-                        switch_res = {"ok": False, "status": "failed", "error": str(exc), "target": agent}
-                    result["switch"] = switch_res
-                    if switch_res.get("ok") and switch_res.get("status") in ("switched", "dry-run"):
-                        result["level"] = "auto_switch"
-                        msg = (
-                            f"旧会话上下文约 {context_tokens} tokens，达到阈值 {threshold:.0f}；"
-                            f"已自动切换到新的 {agent} 会话继续任务。"
-                        )
-                        if dry_run:
-                            msg = f"将因上下文过长自动切换：{agent}（{context_tokens} tokens ≥ {threshold:.0f}，dry-run）。"
-                            result["hook_output"] = _switch_hook_output(event, msg, block=False)
-                        else:
-                            result["hook_output"] = _switch_hook_output(event, msg, block=True)
-                            try:
-                                _log(home, "switch", f"auto_context {agent} tokens={context_tokens} threshold={threshold:.0f} project={marker['project']} status={switch_res.get('status')}")
-                            except OSError:
-                                pass
-                        return result
-                    if not dry_run:
-                        switch_mod.auto_switch_release(home, key)
-                    err = switch_res.get("error") or "切换失败"
-                    result["switch_error"] = err
-                    try:
-                        _log(home, "switch", f"auto_context failed {agent} tokens={context_tokens} err={err}")
-                    except OSError:
-                        pass
-                else:
+                if info is not None:
                     result["level"] = "auto_switch_duplicate"
                     result["switch"] = info
-                    if info:
+                    if not is_stop:
                         msg = (
                             f"本会话上下文约 {info.get('context_tokens', context_tokens)} tokens，"
                             "已超过阈值并自动切换到新会话；请在新会话继续，不要继续使用旧会话。"
                         )
-                        if event == "SessionStart":
+                        if is_session_start:
                             result["hook_output"] = _switch_hook_output(event, msg, block=False)
                         else:
                             result["hook_output"] = _switch_hook_output(event, msg, block=True)
                     return result
+                if is_preinvocation:
+                    # PreInvocation fires before every model call, including mid-task tool loops.
+                    # Never switch here; the Stop hook performs the switch once the task finishes.
+                    result["level"] = "auto_switch_deferred"
+                    result["auto_switch_deferred"] = "task_running"
+                    try:
+                        _log(home, "switch", f"auto_context deferred {agent} tokens={context_tokens} threshold={threshold:.0f} reason=preinvocation project={marker['project']}")
+                    except OSError:
+                        pass
+                elif is_user_prompt and prev_task_running:
+                    result["level"] = "auto_switch_deferred"
+                    result["auto_switch_deferred"] = "task_running"
+                    try:
+                        _log(home, "switch", f"auto_context deferred {agent} tokens={context_tokens} threshold={threshold:.0f} reason=task_running project={marker['project']}")
+                    except OSError:
+                        pass
+                else:
+                    detail = {
+                        "agent": agent,
+                        "project": marker.get("project"),
+                        "session_id": marker.get("session_id"),
+                        "context_tokens": context_tokens,
+                        "threshold": threshold,
+                        "at": _iso(ts),
+                    }
+                    claimed = switch_mod.auto_switch_claim(home, key, detail, dry_run=dry_run)
+                    if claimed:
+                        try:
+                            switch_res = switch_mod.switch_session(
+                                home=home,
+                                to_agent=agent,
+                                from_agent=agent,
+                                cwd=cwd_path,
+                                project_root=project_root,
+                                marker=marker,
+                                reason="auto_context",
+                                user_prompt=prompt_text or None,
+                                dry_run=dry_run,
+                                config=cfg,
+                                context_tokens=context_tokens,
+                                threshold=threshold,
+                            )
+                        except Exception as exc:
+                            switch_res = {"ok": False, "status": "failed", "error": str(exc), "target": agent}
+                        result["switch"] = switch_res
+                        if switch_res.get("ok") and switch_res.get("status") in ("switched", "dry-run"):
+                            result["level"] = "auto_switch"
+                            msg = (
+                                f"旧会话上下文约 {context_tokens} tokens，达到阈值 {threshold:.0f}；"
+                                f"已自动切换到新的 {agent} 会话继续任务。"
+                            )
+                            if dry_run:
+                                msg = f"将因上下文过长自动切换：{agent}（{context_tokens} tokens ≥ {threshold:.0f}，dry-run）。"
+                                if not is_stop:
+                                    result["hook_output"] = _switch_hook_output(event, msg, block=False)
+                            elif is_stop:
+                                # Task finished and the switch has been launched; let the old agent stop.
+                                if agent != "antigravity":
+                                    result["hook_output"] = None
+                                try:
+                                    _log(home, "switch", f"auto_context_stop {agent} tokens={context_tokens} threshold={threshold:.0f} project={marker['project']} status={switch_res.get('status')}")
+                                except OSError:
+                                    pass
+                            else:
+                                result["hook_output"] = _switch_block_output(agent, event, msg, switch_res)
+                                try:
+                                    _log(home, "switch", f"auto_context {agent} tokens={context_tokens} threshold={threshold:.0f} project={marker['project']} status={switch_res.get('status')}")
+                                except OSError:
+                                    pass
+                            return result
+                        if not dry_run:
+                            switch_mod.auto_switch_release(home, key)
+                        err = switch_res.get("error") or "切换失败"
+                        result["switch_error"] = err
+                        try:
+                            _log(home, "switch", f"auto_context failed {agent} tokens={context_tokens} err={err}")
+                        except OSError:
+                            pass
+                    else:
+                        result["level"] = "auto_switch_duplicate"
+                        result["switch"] = info
+                        if is_stop:
+                            return result
 
     qcfg = cfg.get("quota", {})
     remaining, error = query_remaining(agent, cfg, home)
@@ -668,8 +775,8 @@ def guard(
     if level in ("warn", "critical"):
         message = build_warning_message(agent, remaining, level, warn, crit, project_root)
         result["message"] = message
-    if event in ("UserPromptSubmit", "SessionStart"):
-        if message is not None:
+    if is_user_prompt or is_session_start:
+        if message is not None and not is_stop:
             result["hook_output"] = {
                 "hookSpecificOutput": {
                     "hookEventName": event,
@@ -681,7 +788,7 @@ def guard(
                     _log(home, "guard", f"{agent} remaining={fmt_pct(remaining)} level={level} event={event} project={marker['project']}")
                 except OSError:
                     pass
-    elif event == "PreInvocation":
+    elif is_preinvocation:
         # Antigravity contract: strict protojson shape, must always emit a valid object.
         conversation = str(session_id or transcript or cwd_path)
         steps: list[dict] = []
@@ -793,6 +900,59 @@ def build_resume_prompt(project_root, from_agent: str | None = None, home: Path 
     return "\n".join(lines)
 
 
+_GENERIC_HANDOFF_NEXT_PREFIXES = (
+    "读取 project_state.md 与最近交接，继续未完成的任务",
+)
+
+
+def _brief_text(text, limit: int = 320) -> str:
+    """Single-line, placeholder-filtered, length-capped summary text for briefs in prompts."""
+    if not text:
+        return ""
+    s = re.sub(r"\s+", " ", str(text)).strip()
+    if not s:
+        return ""
+    low = s.casefold()
+    if s.startswith("<!--") or "<!-- fill" in low:
+        return ""
+    if s.strip("（）() .。").casefold() in ("未设置", "none", "无", ""):
+        return ""
+    if low.startswith(_GENERIC_HANDOFF_NEXT_PREFIXES):
+        return ""
+    if limit and len(s) > limit:
+        s = s[: max(0, limit - 1)].rstrip() + "…"
+    return s
+
+
+def _recent_handoff_next(root: Path, limit: int = 320) -> str:
+    """Latest meaningful `Next` line from the project Session log (skipping generic switch entries)."""
+    path = Path(root) / ".context" / "PROJECT_STATE.md"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    marker = re.search(r"^##\s+Session log\s*$", text, flags=re.M)
+    if not marker:
+        return ""
+    parts = re.split(r"(?m)^###\s+", text[marker.end():])[1:]
+    for part in reversed(parts):
+        fields: dict[str, str] = {}
+        current = None
+        for line in part.splitlines()[1:]:
+            fm = re.match(r"^\s*[-*]\s*(Did|Next|Blocker)\s*[:：]\s*(.*)$", line, flags=re.I)
+            if fm:
+                current = fm.group(1).lower()
+                fields[current] = fm.group(2).strip()
+            elif current and line[:1].isspace() and line.strip():
+                fields[current] = (fields[current] + " " + line.strip()).strip()
+            elif line.startswith("#"):
+                break
+        hint = _brief_text(fields.get("next"), limit=limit)
+        if hint:
+            return hint
+    return ""
+
+
 def build_direct_instruction(
     cwd_path: Path,
     source: str | None = None,
@@ -832,6 +992,24 @@ def build_direct_instruction(
         add(root / ".context" / "PLAN.md", "项目计划")
         add(root / ".context" / "DECISIONS.md", "项目决策")
         add(root / ".context" / "LESSONS.md", "项目教训")
+        summary = context.summarize_state(root)
+        focus = _brief_text(summary.get("focus"), limit=200)
+        if focus:
+            lines.append(f"当前焦点：{focus}")
+        acts = [_brief_text(a, limit=240) for a in (summary.get("next_actions") or [])]
+        acts = [a for a in acts if a]
+        if acts:
+            lines.append("下一步任务（Next actions）：")
+            lines.extend(f"{i}. {a}" for i, a in enumerate(acts[:3], 1))
+            if len(acts) > 3:
+                lines.append(f"（其余 {len(acts) - 3} 项见 PROJECT_STATE.md）")
+        handoff_next = _recent_handoff_next(root, limit=320)
+        if handoff_next and handoff_next not in acts[:3]:
+            lines.append(f"最近交接下一步：{handoff_next}")
+        blockers = [_brief_text(b, limit=200) for b in (summary.get("blockers") or [])]
+        blockers = [b for b in blockers if b]
+        if blockers:
+            lines.append("已知阻塞：" + _brief_text("；".join(blockers), limit=320))
     else:
         lines.append(
             f"你是接手 {source_label} 工作的 {target_label} 会话。"
@@ -1065,7 +1243,8 @@ def _launch_vscode(cwd_path: Path, prompt: str, failover_cfg: dict, home: Path, 
         uri_err = ""
         submit_err = ""
         try:
-            proc = subprocess.run(focus_args, cwd=str(cwd_path), capture_output=True, text=True, timeout=15)
+            proc = subprocess.run(focus_args, cwd=str(cwd_path), capture_output=True,
+                                  encoding="utf-8", errors="replace", timeout=15)
             rc_focus = proc.returncode
             focus_err = (proc.stderr or "").strip()
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -1087,7 +1266,8 @@ def _launch_vscode(cwd_path: Path, prompt: str, failover_cfg: dict, home: Path, 
                 "cwd": str(cwd_path),
             }
         try:
-            proc = subprocess.run(uri_args, cwd=str(cwd_path), capture_output=True, text=True, timeout=15)
+            proc = subprocess.run(uri_args, cwd=str(cwd_path), capture_output=True,
+                                  encoding="utf-8", errors="replace", timeout=15)
             rc_uri = proc.returncode
             uri_err = (proc.stderr or "").strip()
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -1146,7 +1326,8 @@ def _launch_vscode(cwd_path: Path, prompt: str, failover_cfg: dict, home: Path, 
         )
         log_lines.append(f"submit: {submit_args}")
         try:
-            proc = subprocess.run(submit_args, cwd=str(cwd_path), capture_output=True, text=True, timeout=15)
+            proc = subprocess.run(submit_args, cwd=str(cwd_path), capture_output=True,
+                                  encoding="utf-8", errors="replace", timeout=15)
             rc_submit = proc.returncode
             submit_err = (proc.stderr or "").strip()
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -1286,7 +1467,17 @@ def watch_once(home: Path | None = None, dry_run: bool = False, now: float | Non
             if threshold > 0 and context_tokens >= threshold:
                 idle_need = float(switch_cfg.get("auto_context_idle_seconds", DEFAULT_SWITCH["auto_context_idle_seconds"]))
                 transcript_age = switch_mod.transcript_age_seconds(marker)
-                if transcript_age is not None and idle_need > 0 and transcript_age < idle_need:
+                task_finished = switch_mod.session_task_finished(marker)
+                if task_finished is False:
+                    # The agent is still working on the task: do not interrupt it. The Stop
+                    # hook switches as soon as the task ends; the watcher re-checks each tick.
+                    payload["context_waiting_for_task"] = True
+                    payload["reason"] = "task still running; waiting for it to finish before auto switch"
+                    try:
+                        _log(home, "watch", f"context switch deferred agent={agent} tokens={context_tokens} threshold={threshold:.0f} reason=task_running project={project_path}")
+                    except OSError:
+                        pass
+                elif task_finished is None and transcript_age is not None and idle_need > 0 and transcript_age < idle_need:
                     payload["context_idle_wait_seconds"] = round(idle_need - transcript_age, 1)
                 else:
                     detail = {
@@ -1305,6 +1496,7 @@ def watch_once(home: Path | None = None, dry_run: bool = False, now: float | Non
                         return payload
                     if switch_mod.auto_switch_claim(home, key, detail, dry_run=dry_run):
                         if dry_run:
+                            term_ctx = switch_mod.terminal_context(home, marker)
                             payload["status"] = "triggered"
                             payload["trigger_reason"] = "context"
                             payload["actions"] = [{
@@ -1318,6 +1510,7 @@ def watch_once(home: Path | None = None, dry_run: bool = False, now: float | Non
                                 "project": str(proj_root) if proj_root is not None else None,
                                 "cwd": str(proj_root or Path(marker.get("cwd") or home)),
                                 "origin": str(marker.get("origin") or "terminal"),
+                                "mode": "in-terminal" if term_ctx is not None else "terminal",
                             }]
                             return payload
                         try:
@@ -1349,7 +1542,10 @@ def watch_once(home: Path | None = None, dry_run: bool = False, now: float | Non
                         if sw.get("handoff"):
                             action["handoff"] = sw["handoff"]
                         launch = sw.get("launch") or {}
-                        for field in ("mode", "pid", "log", "script", "prompt_file", "uri", "submitted", "error"):
+                        for field in (
+                            "mode", "pid", "agent_pid", "terminal_token", "log", "script",
+                            "prompt_file", "uri", "submitted", "relaunch_file", "error",
+                        ):
                             if launch.get(field) is not None:
                                 action[field] = launch[field]
                         payload["actions"] = [action]

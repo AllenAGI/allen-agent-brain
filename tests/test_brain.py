@@ -20,11 +20,15 @@ sys.path.insert(0, str(REPO))
 from brain import context, harnesses, quota, skills, switch as switch_mod  # noqa: E402
 
 
-def _run(args, home, brain_repo=None, cwd=None, stdin=None):
+def _run(args, home, brain_repo=None, cwd=None, stdin=None, env_extra=None):
     env = os.environ.copy()
     env["HOME"] = str(home)
     env["AGENT_BRAIN_HOME"] = str(brain_repo or REPO)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    for key in ("AGENT_BRAIN_TERMINAL_TOKEN", "AGENT_BRAIN_IN_TERMINAL", "AGENT_BRAIN_TERMINAL_AGENT"):
+        env.pop(key, None)
+    if env_extra:
+        env.update(env_extra)
     return subprocess.run(
         [sys.executable, str(BRAIN_BIN), *args],
         capture_output=True,
@@ -279,9 +283,11 @@ class TestSyncAndInstall(BrainTestCase):
         sdata = _json(s)
         self.assertTrue(sdata["ok"])
         self.assertEqual(sdata["drift"], 0)
-        self.assertEqual(sdata["skills"]["hub"], 1)
+        expected_hub = len(list((brain / "skills").rglob("SKILL.md")))
+        self.assertGreaterEqual(expected_hub, 2)
+        self.assertEqual(sdata["skills"]["hub"], expected_hub)
         self.assertEqual(sdata["skills"]["external"], 1)
-        self.assertEqual(sdata["skills"]["total"], 2)
+        self.assertEqual(sdata["skills"]["total"], expected_hub + 1)
 
     def test_install_is_idempotent(self):
         self.make_home()
@@ -460,7 +466,9 @@ class TestSyncAndInstall(BrainTestCase):
         data = _json(p)
         self.assertTrue(data["ok"])
         self.assertEqual(data["drift"], 0)
-        self.assertEqual(data["skills"]["hub"], 1)
+        expected_hub = len(list((REPO / "skills").rglob("SKILL.md")))
+        self.assertGreaterEqual(expected_hub, 2)
+        self.assertEqual(data["skills"]["hub"], expected_hub)
 
     def test_doctor_ok_after_install_and_reports_missing_files(self):
         self.make_home()
@@ -1645,6 +1653,142 @@ class TestQuota(BrainTestCase):
         )
         self.assertEqual(switch_mod.context_tokens_from_transcript(transcript), 100)
 
+    def test_detect_origin_ignores_agent_binary_living_under_vscode_server(self):
+        claude_in_terminal = (
+            "/home/user/.vscode-server/extensions/anthropic.claude-code-2.1.358-linux-x64/"
+            "resources/native-binary/claude --dangerously-skip-permissions"
+        )
+        self.assertFalse(quota._cmdline_is_vscode(claude_in_terminal))
+        claude_in_vscode_sidebar = (
+            "/home/user/.vscode-server/extensions/anthropic.claude-code-2.1.358-linux-x64/"
+            "resources/native-binary/claude --output-format stream-json"
+        )
+        self.assertFalse(quota._cmdline_is_vscode(claude_in_vscode_sidebar))
+        self.assertTrue(quota._cmdline_is_vscode(
+            "/home/user/.vscode-server/bin/5333/node /home/user/.vscode-server/bin/5333/out/bootstrap-fork --type=extensionHost"
+        ))
+        self.assertTrue(quota._cmdline_is_vscode(
+            "/home/user/.vscode-server/bin/5333/node /home/user/.vscode-server/bin/5333/out/bootstrap-fork --type=ptyHost"
+        ))
+        self.assertTrue(quota._cmdline_is_vscode(
+            "/bin/bash --init-file /home/user/.vscode-server/bin/5333/out/vs/workbench/contrib/terminal/common/scripts/shellIntegration-bash.sh"
+        ))
+        self.assertTrue(quota._cmdline_is_vscode("/usr/bin/node /usr/lib/code-server/out/server-main.js"))
+        self.assertTrue(quota._cmdline_is_vscode("/usr/lib/code-server/bin/code-server --host 127.0.0.1"))
+        self.assertFalse(quota._cmdline_is_vscode("-bash"))
+
+    def test_terminal_switch_relaunches_in_current_terminal_and_blocks_old_agent(self):
+        brain = self.make_brain()
+        proj = self.init_project(brain, "in-terminal-proj")
+        started = self.tmp / "in-terminal-start.jsonl"
+        relaunched = self.tmp / "in-terminal-relaunch.jsonl"
+        long_agent = self.tmp / "long_agent.py"
+        long_agent.write_text(
+            "import json, os, pathlib, sys, time\n"
+            "with pathlib.Path(sys.argv[1]).open('a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps({'pid': os.getpid(), 'argv': sys.argv[2:], 'cwd': os.getcwd()}) + '\\n')\n"
+            "while True:\n"
+            "    time.sleep(0.2)\n",
+            encoding="utf-8",
+        )
+        relaunch_agent = self.tmp / "relaunch_agent.py"
+        relaunch_agent.write_text(
+            "import json, os, pathlib, sys\n"
+            "with pathlib.Path(sys.argv[1]).open('a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps({'pid': os.getpid(), 'argv': sys.argv[2:], 'cwd': os.getcwd()}) + '\\n')\n",
+            encoding="utf-8",
+        )
+        (proj / ".context" / "PROJECT_STATE.md").write_text(
+            "# PROJECT_STATE.md — in-terminal-proj\n\n"
+            "**Last updated:** 2026-12-24\n"
+            "**Owner:** project maintainers\n"
+            "**Current phase:** Active\n"
+            "**Current focus:** 验证会话切换首条提示\n\n"
+            "## Next actions\n\n"
+            "1. 验证新会话首条提示包含下一步任务\n"
+            "2. 补全回归测试\n\n"
+            "## Blockers & open questions\n\n"
+            "- None.\n\n"
+            "## Session log\n\n"
+            "### 2026-12-24 · claude\n"
+            "- Did: 准备会话切换\n"
+            "- Next: 验证新会话收到简明任务摘要后再跑全量测试\n"
+            "- Blocker: None\n",
+            encoding="utf-8",
+        )
+        self.write_config(
+            self.write_fixture({"claude": {"five_hour": {"remaining_percent": 80}}}),
+            switch={
+                "auto": False,
+                "enabled": True,
+                "in_terminal_kill_delay_seconds": 0.05,
+                "commands": {"claude": [sys.executable, str(relaunch_agent), str(relaunched), "{prompt}"]},
+            },
+        )
+        env = os.environ.copy()
+        env["HOME"] = str(self.home)
+        env["AGENT_BRAIN_HOME"] = str(brain)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        for key in ("AGENT_BRAIN_TERMINAL_TOKEN", "AGENT_BRAIN_IN_TERMINAL", "AGENT_BRAIN_TERMINAL_AGENT"):
+            env.pop(key, None)
+        wrapper = subprocess.Popen(
+            [
+                sys.executable, str(BRAIN_BIN), "agent-run", "--agent", "claude", "--",
+                sys.executable, str(long_agent), str(started),
+            ],
+            env=env,
+            cwd=str(proj),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(lambda: wrapper.poll() is None and wrapper.kill())
+
+        reg_dir = self.home / ".local" / "state" / "agent-brain" / "terminal"
+        self.assertTrue(_wait_for(lambda: bool(list(reg_dir.glob("*.json"))) if reg_dir.is_dir() else False))
+        reg_file = next(reg_dir.glob("*.json"))
+        reg = json.loads(reg_file.read_text(encoding="utf-8"))
+        token = reg["token"]
+        self.assertEqual(reg["agent"], "claude")
+        self.assertTrue(_wait_for(started.exists))
+        first = json.loads(started.read_text(encoding="utf-8").splitlines()[0])
+        self.assertEqual(first["pid"], reg["pid"])
+
+        payload = json.dumps({
+            "hook_event_name": "UserPromptSubmit",
+            "cwd": str(proj),
+            "session_id": "in-terminal-1",
+            "prompt": "切换会话",
+        })
+        p = _run(
+            ["quota-guard", "--agent", "claude"],
+            self.home,
+            brain,
+            stdin=payload,
+            env_extra={"AGENT_BRAIN_TERMINAL_TOKEN": token},
+        )
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        out = _json(p)
+        self.assertIs(out.get("continue"), False, out)
+        self.assertNotIn("decision", out)
+        active = json.loads((self.home / ".local" / "state" / "agent-brain" / "active.json").read_text(encoding="utf-8"))
+        self.assertEqual(active.get("terminal_token"), token)
+        self.assertEqual(active.get("agent_pid"), reg["pid"])
+
+        self.assertTrue(_wait_for(relaunched.exists, timeout=8.0))
+        rec = json.loads(relaunched.read_text(encoding="utf-8").splitlines()[0])
+        self.assertEqual(rec["cwd"], str(proj.resolve()))
+        self.assertIn(str(proj.resolve() / ".context" / "PROJECT_STATE.md"), rec["argv"][0])
+        self.assertIn("Claude Code 会话", rec["argv"][0])
+        self.assertIn("当前焦点：验证会话切换首条提示", rec["argv"][0])
+        self.assertIn("下一步任务（Next actions）：", rec["argv"][0])
+        self.assertIn("1. 验证新会话首条提示包含下一步任务", rec["argv"][0])
+        self.assertIn("最近交接下一步：验证新会话收到简明任务摘要后再跑全量测试", rec["argv"][0])
+        self.assertNotIn("读取 PROJECT_STATE.md 与最近交接，继续未完成的任务", rec["argv"][0])
+        self.assertEqual(wrapper.wait(timeout=5), 0)
+        self.assertFalse(reg_file.exists())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(first["pid"], 0)
+
     def test_cli_switch_same_agent_and_any_target(self):
         brain = self.make_brain()
         proj = self.init_project(brain, "switch-proj")
@@ -2024,6 +2168,58 @@ class TestQuota(BrainTestCase):
         self.assertIn("**Last updated:** 2026-12-24", tpl)
         self.assertIn("## Next actions", tpl)
 
+    def test_direct_instruction_includes_brief_actions_and_filters_placeholders(self):
+        brain = self.make_brain()
+        proj = self.init_project(brain, "brief-actions-proj")
+        long_action = "长动作" * 100
+        (proj / ".context" / "PROJECT_STATE.md").write_text(
+            "# PROJECT_STATE.md — brief-actions-proj\n\n"
+            "**Last updated:** 2026-12-24\n"
+            "**Owner:** project maintainers\n"
+            "**Current phase:** Active\n"
+            "**Current focus:** 完成 parser 重构\n\n"
+            "## Next actions\n\n"
+            "1. 先跑 parser 回归测试\n"
+            "2. <!-- fill: next concrete step for this project -->\n"
+            "3. 补全文档并通过 check\n"
+            "4. " + long_action + "\n"
+            "5. 通知团队结果\n\n"
+            "## Blockers & open questions\n\n"
+            "- 缺少真实样本\n"
+            "- None.\n\n"
+            "## Session log\n\n"
+            "### 2026-12-24 · claude\n"
+            "- Did: 实现 parser 重构主体\n"
+            "- Next: 补完 CLI 参数校验后再跑全量测试\n"
+            "- Blocker: 无\n\n"
+            "### 2026-12-24 · claude\n"
+            "- Did: (switch) 会话切换：claude → claude（手动/CLI）\n"
+            "- Next: 读取 PROJECT_STATE.md 与最近交接，继续未完成的任务（新会话）。\n"
+            "- Blocker: None\n",
+            encoding="utf-8",
+        )
+        old_brain = os.environ.get("AGENT_BRAIN_HOME")
+        os.environ["AGENT_BRAIN_HOME"] = str(brain)
+        try:
+            inst = quota.build_direct_instruction(proj, source="codex", target_label="Codex")
+        finally:
+            if old_brain is None:
+                os.environ.pop("AGENT_BRAIN_HOME", None)
+            else:
+                os.environ["AGENT_BRAIN_HOME"] = old_brain
+        self.assertIn("当前焦点：完成 parser 重构", inst)
+        self.assertIn("下一步任务（Next actions）：", inst)
+        self.assertIn("1. 先跑 parser 回归测试", inst)
+        self.assertIn("2. 补全文档并通过 check", inst)
+        self.assertIn("其余 1 项见 PROJECT_STATE.md", inst)
+        self.assertNotIn("通知团队结果", inst)
+        self.assertNotIn("<!-- fill", inst)
+        self.assertIn("最近交接下一步：补完 CLI 参数校验后再跑全量测试", inst)
+        self.assertNotIn("读取 PROJECT_STATE.md 与最近交接", inst)
+        self.assertIn("已知阻塞：缺少真实样本", inst)
+        self.assertNotIn(long_action, inst)
+        self.assertIn("…", inst)
+
     def test_switch_in_uninitialized_dir_uses_empty_fallback_without_polluting_global_state(self):
         brain = self.make_brain()
         uninit = self.tmp / "loose-dir"
@@ -2053,6 +2249,307 @@ class TestQuota(BrainTestCase):
         self.assertIn("空模板兜底", rec["argv"][0])
         self.assertIn(str(brain / "AGENTS.md"), rec["argv"][0])
         self.assertNotIn(str(brain / ".context" / "PROJECT_STATE.md"), rec["argv"][0])
+    def test_hooks_install_adds_stop_hook_for_all_agents(self):
+        (self.home / ".claude").mkdir()
+        (self.home / ".codex").mkdir()
+        (self.home / ".gemini" / "config").mkdir(parents=True)
+        claude_cfg = self.home / ".claude" / "settings.json"
+        codex_cfg = self.home / ".codex" / "hooks.json"
+        agy_cfg = self.home / ".gemini" / "config" / "hooks.json"
+        claude_cfg.write_text(json.dumps({
+            "hooks": {
+                "Stop": [{"hooks": [{"type": "command", "command": "echo other-stop"}]}],
+                "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "echo other-prompt"}]}],
+            }
+        }, indent=2), encoding="utf-8")
+
+        res = _json(_run(["hooks", "install", "--json"], self.home))
+        self.assertTrue(res["ok"], res)
+        for agent in ("claude", "codex", "antigravity"):
+            self.assertEqual(res["harness"][agent]["action"], "installed", agent)
+
+        dc = json.loads(claude_cfg.read_text(encoding="utf-8"))
+        for event in ("UserPromptSubmit", "Stop"):
+            cmds = [h["command"] for e in dc["hooks"][event] for h in e["hooks"]]
+            self.assertTrue(any("quota-guard --agent claude" in c for c in cmds), (event, cmds))
+        self.assertIn("echo other-stop", [h["command"] for e in dc["hooks"]["Stop"] for h in e["hooks"]])
+        self.assertIn("echo other-prompt", [h["command"] for e in dc["hooks"]["UserPromptSubmit"] for h in e["hooks"]])
+
+        dx = json.loads(codex_cfg.read_text(encoding="utf-8"))
+        for event in ("UserPromptSubmit", "Stop"):
+            cmds = [h["command"] for e in dx["hooks"][event] for h in e["hooks"]]
+            self.assertTrue(any("quota-guard --agent codex" in c for c in cmds), (event, cmds))
+
+        da = json.loads(agy_cfg.read_text(encoding="utf-8"))
+        node = da["agent-brain-quota-guard"]
+        for event in ("PreInvocation", "Stop"):
+            cmds = [h["command"] for h in node[event]]
+            self.assertTrue(any("quota-guard --agent antigravity" in c for c in cmds), (event, cmds))
+
+        again = _json(_run(["hooks", "install", "--json"], self.home))
+        for agent in ("claude", "codex", "antigravity"):
+            self.assertEqual(again["harness"][agent]["action"], "present", agent)
+
+        un = _json(_run(["hooks", "uninstall", "--json"], self.home))
+        self.assertTrue(un["ok"], un)
+        dc3 = json.loads(claude_cfg.read_text(encoding="utf-8"))
+        self.assertEqual([h["command"] for e in dc3["hooks"]["UserPromptSubmit"] for h in e["hooks"]], ["echo other-prompt"])
+        self.assertEqual([h["command"] for e in dc3["hooks"]["Stop"] for h in e["hooks"]], ["echo other-stop"])
+        dx3 = json.loads(codex_cfg.read_text(encoding="utf-8"))
+        self.assertNotIn("UserPromptSubmit", dx3.get("hooks", {}))
+        self.assertNotIn("Stop", dx3.get("hooks", {}))
+        da3 = json.loads(agy_cfg.read_text(encoding="utf-8"))
+        self.assertNotIn("agent-brain-quota-guard", da3)
+
+    def test_transcript_task_state_claude_codex_and_session_finished(self):
+        claude_done = self.tmp / "claude-done.jsonl"
+        claude_done.write_text(
+            "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n"
+            "{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"usage\":{\"input_tokens\":900}}}\n"
+            "{\"type\":\"attachment\",\"attachment\":{}}\n"
+            "{\"type\":\"system\",\"subtype\":\"stop_hook_summary\"}\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(switch_mod.transcript_task_state(claude_done, "claude"), "finished")
+        self.assertTrue(switch_mod.session_task_finished({"agent": "claude", "transcript_path": str(claude_done)}))
+
+        claude_running = self.tmp / "claude-running.jsonl"
+        claude_running.write_text(
+            "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n"
+            "{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\"}],\"usage\":{\"input_tokens\":1000}}}\n"
+            "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\"}]}}\n"
+            "{\"type\":\"call-started\"}\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(switch_mod.transcript_task_state(claude_running, "claude"), "running")
+        self.assertFalse(switch_mod.session_task_finished({"agent": "claude", "transcript_path": str(claude_running)}))
+
+        claude_unknown = self.tmp / "claude-unknown.jsonl"
+        claude_unknown.write_text(
+            "{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n",
+            encoding="utf-8",
+        )
+        self.assertIsNone(switch_mod.transcript_task_state(claude_unknown, "claude"))
+        self.assertFalse(switch_mod.session_task_finished({"agent": "claude", "task_state": "running", "transcript_path": str(claude_unknown)}))
+        self.assertTrue(switch_mod.session_task_finished({"agent": "claude", "task_state": "finished"}))
+        self.assertIsNone(switch_mod.session_task_finished({"agent": "claude"}))
+
+        codex = self.tmp / "codex-rollout.jsonl"
+        codex.write_text(
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"t1\"}}\n"
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n"
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\",\"message\":\"working\"}}\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(switch_mod.transcript_task_state(codex, "codex"), "running")
+        with codex.open("a", encoding="utf-8") as fh:
+            fh.write("{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n")
+        self.assertEqual(switch_mod.transcript_task_state(codex, "codex"), "finished")
+        self.assertEqual(switch_mod.transcript_task_state(codex, None), "finished")
+
+    def test_watcher_auto_context_waits_for_running_task_then_switches(self):
+        brain = self.make_brain()
+        proj = self.init_project(brain, "watch-task-proj")
+        fo_cmd, record = self.make_failover_fake()
+        transcript = self.tmp / "watch-task-transcript.jsonl"
+        transcript.write_text(
+            "{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\"}],\"usage\":{\"input_tokens\":1000}}}\n",
+            encoding="utf-8",
+        )
+        self.write_config(
+            self.write_fixture({"claude": {"five_hour": {"remaining_percent": 80}}}),
+            failover_cmd=fo_cmd,
+            failover={"mode": "background", "background_command": fo_cmd},
+            switch={"auto": True, "enabled": True, "context_switch_tokens": 800, "auto_context_idle_seconds": 0},
+        )
+        marker = {
+            "agent": "claude",
+            "event": "UserPromptSubmit",
+            "cwd": str(proj),
+            "project": str(proj),
+            "session_id": "watch-running-1",
+            "transcript_path": str(transcript),
+            "origin": "terminal",
+            "task_state": "running",
+            "updated_at": time.time(),
+            "updated_at_iso": quota._iso(),
+        }
+        quota.write_active(self.home, marker)
+        first = _json(_run(["watch-quota", "--json"], self.home, brain))
+        self.assertNotEqual(first.get("status"), "triggered", first)
+        self.assertTrue(first["context_waiting_for_task"])
+        self.assertIn("still running", first["reason"])
+        self.assertFalse(record.exists())
+
+        with transcript.open("a", encoding="utf-8") as fh:
+            fh.write("{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"usage\":{\"input_tokens\":1000}}}\n")
+        marker["updated_at"] = time.time()
+        quota.write_active(self.home, marker)
+        second = _json(_run(["watch-quota", "--json"], self.home, brain))
+        self.assertEqual(second["status"], "triggered", second)
+        self.assertEqual(second["trigger_reason"], "context")
+        self.assertTrue(_wait_for(record.exists))
+
+    def test_guard_threshold_switch_waits_for_task_stop(self):
+        brain = self.make_brain()
+        proj = self.init_project(brain, "guard-task-proj")
+        fo_cmd, record = self.make_failover_fake()
+        transcript = self.tmp / "guard-task-transcript.jsonl"
+        transcript.write_text(
+            "{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\"}],\"usage\":{\"input_tokens\":50,\"cache_read_input_tokens\":950}}}\n",
+            encoding="utf-8",
+        )
+        self.write_config(
+            self.write_fixture({"claude": {"five_hour": {"remaining_percent": 80}}, "antigravity": {"five_hour": {"remaining_percent": 80}}}),
+            failover_cmd=fo_cmd,
+            failover={"mode": "background", "background_command": fo_cmd},
+            switch={"auto": True, "enabled": True, "context_switch_tokens": 800},
+        )
+
+        # PreInvocation with threshold exceeded records running state but never switches mid-task.
+        pre_payload = json.dumps({
+            "hookEventName": "PreInvocation",
+            "cwd": str(proj),
+            "conversationId": "task-sess-1",
+            "transcript_path": str(transcript),
+        })
+        p = self.guard("antigravity", cwd=proj, session="task-sess-1", stdin=pre_payload)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        helper_out = _json(p)
+        self.assertEqual(set(helper_out.keys()), {"injectSteps", "terminationBehavior"}, helper_out)
+        self.assertEqual(helper_out["injectSteps"], [])
+        self.assertFalse(record.exists())
+        active = json.loads((self.home / ".local" / "state" / "agent-brain" / "active.json").read_text(encoding="utf-8"))
+        self.assertEqual(active.get("task_state"), "running")
+
+        # UserPromptSubmit arriving while the previous task in the same session is still running defers too.
+        mid_payload = json.dumps({
+            "hook_event_name": "UserPromptSubmit",
+            "cwd": str(proj),
+            "session_id": "task-sess-1",
+            "prompt": "继续",
+            "transcript_path": str(transcript),
+        })
+        # Active marker from the previous event belongs to antigravity; match the same session id.
+        p_mid = self.guard("claude", cwd=proj, session="task-sess-1", stdin=mid_payload)
+        self.assertEqual(p_mid.returncode, 0, p_mid.stderr)
+        # Deferred: no block JSON and no new session launched; the prompt proceeds in the running session.
+        self.assertEqual(p_mid.stdout.strip(), "", p_mid.stdout)
+        self.assertFalse(record.exists())
+        active_mid = json.loads((self.home / ".local" / "state" / "agent-brain" / "active.json").read_text(encoding="utf-8"))
+        self.assertEqual(active_mid.get("task_state"), "running")
+
+        # Stop hook: task finished with context above threshold -> switch now, no block output.
+        transcript.write_text(
+            "{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"usage\":{\"input_tokens\":50,\"cache_read_input_tokens\":950}}}\n",
+            encoding="utf-8",
+        )
+        stop_payload = json.dumps({
+            "hook_event_name": "Stop",
+            "cwd": str(proj),
+            "session_id": "task-sess-1",
+            "transcript_path": str(transcript),
+        })
+        p_stop = self.guard("claude", cwd=proj, session="task-sess-1", stdin=stop_payload)
+        self.assertEqual(p_stop.returncode, 0, p_stop.stderr)
+        self.assertEqual(p_stop.stdout.strip(), "", p_stop.stdout)
+        self.assertTrue(_wait_for(record.exists))
+        self.assertIn("(auto) 会话因上下文过长切换：claude → claude", (proj / ".context" / "PROJECT_STATE.md").read_text(encoding="utf-8"))
+
+    def test_antigravity_stop_hook_allows_stop_and_switches(self):
+        brain = self.make_brain()
+        proj = self.init_project(brain, "agy-stop-proj")
+        fake_agent, agent_record, fake_term, term_record = self.make_switch_fakes("agystop")
+        cmd = ["python3", str(fake_agent), str(agent_record), "{prompt}"]
+        transcript = self.tmp / "agy-transcript.jsonl"
+        transcript.write_text(
+            "{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"usage\":{\"input_tokens\":1000}}}\n",
+            encoding="utf-8",
+        )
+        self.write_config(
+            self.write_fixture({"antigravity": {"five_hour": {"remaining_percent": 80}}}),
+            switch={
+                "auto": True,
+                "enabled": True,
+                "context_switch_tokens": 800,
+                "commands": {"antigravity": cmd},
+                "terminal_command": ["python3", str(fake_term), str(term_record), "{script}"],
+            },
+        )
+        payload = json.dumps({
+            "hookEventName": "Stop",
+            "cwd": str(proj),
+            "conversationId": "agy-stop-1",
+            "transcript_path": str(transcript),
+        })
+        p = self.guard("antigravity", cwd=proj, session="agy-stop-1", stdin=payload)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = _json(p)
+        self.assertEqual(out.get("decision"), "allow", out)
+        self.assertEqual(out.get("reason"), "")
+        self.assertTrue(_wait_for(agent_record.exists))
+        rec = json.loads(agent_record.read_text(encoding="utf-8").splitlines()[0])
+        self.assertEqual(rec["cwd"], str(proj.resolve()))
+
+    def test_switch_prepares_codex_and_antigravity_trust_settings(self):
+        brain = self.make_brain()
+        proj = self.init_project(brain, "trust-proj")
+        fake_agent, agent_record, fake_term, term_record = self.make_switch_fakes("trust")
+        cmd = ["python3", str(fake_agent), str(agent_record), "{prompt}"]
+        codex_dir = self.home / ".codex"
+        codex_dir.mkdir(exist_ok=True)
+        codex_cfg = codex_dir / "config.toml"
+        codex_cfg.write_text(
+            'model = "gpt"\n\n[projects."/already/trusted"]\ntrust_level = "trusted"\n\n[tui]\nitem = 1\n',
+            encoding="utf-8",
+        )
+        agy_settings = self.home / ".gemini" / "antigravity-cli" / "settings.json"
+        agy_settings.parent.mkdir(parents=True)
+        agy_settings.write_text(json.dumps({"trustedWorkspaces": ["/already/trusted"], "keep": True}, indent=2), encoding="utf-8")
+
+        self.write_config(
+            self.write_fixture({"claude": {"five_hour": {"remaining_percent": 80}}}),
+            switch={
+                "auto": False,
+                "commands": {"codex": cmd, "antigravity": cmd},
+                "terminal_command": ["python3", str(fake_term), str(term_record), "{script}"],
+            },
+        )
+        self.assertEqual(quota.DEFAULT_SWITCH["commands"]["codex"][0], "codex")
+        self.assertIn("--dangerously-bypass-hook-trust", quota.DEFAULT_SWITCH["commands"]["codex"])
+        self.assertIn("check_for_update_on_startup=false", quota.DEFAULT_SWITCH["commands"]["codex"])
+        self.assertIn("--skip-trust", quota.DEFAULT_SWITCH["commands"]["gemini"])
+
+        p = _run(["switch", "codex", "--from", "claude", "--project", str(proj), "--json"], self.home, brain)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        data = _json(p)
+        self.assertEqual(data["status"], "switched", data)
+        self.assertEqual(data["prepared"]["agent"], "codex")
+        self.assertTrue(data["prepared"]["changed"])
+        text = codex_cfg.read_text(encoding="utf-8")
+        self.assertIn(f'[projects."{proj.resolve()}"]', text)
+        self.assertIn("trust_level = \"trusted\"", text)
+        self.assertIn('[projects."/already/trusted"]', text)
+        self.assertIn('model = "gpt"', text)
+        self.assertEqual(text.count(f'[projects."{proj.resolve()}"]'), 1)
+        # second run does not duplicate the section
+        p2 = _run(["switch", "codex", "--from", "claude", "--project", str(proj), "--json"], self.home, brain)
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        data2 = _json(p2)
+        self.assertTrue(data2["prepared"].get("existing"))
+        self.assertEqual(codex_cfg.read_text(encoding="utf-8").count(f'[projects."{proj.resolve()}"]'), 1)
+
+        p3 = _run(["switch", "antigravity", "--from", "claude", "--project", str(proj), "--json"], self.home, brain)
+        self.assertEqual(p3.returncode, 0, p3.stdout + p3.stderr)
+        data3 = _json(p3)
+        self.assertEqual(data3["status"], "switched", data3)
+        self.assertEqual(data3["prepared"]["agent"], "antigravity")
+        self.assertTrue(data3["prepared"]["changed"])
+        settings = json.loads(agy_settings.read_text(encoding="utf-8"))
+        self.assertEqual(settings["trustedWorkspaces"], ["/already/trusted", str(proj.resolve())])
+        self.assertTrue(settings["keep"])
+        self.assertTrue(_wait_for(agent_record.exists))
+
 
 class TestHarnessHelpers(unittest.TestCase):
     def test_link_state_variants(self):

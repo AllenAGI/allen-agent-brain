@@ -96,6 +96,10 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--project", nargs="?", const=".", default=None, metavar="DIR")
     rp.add_argument("--from", dest="from_agent", default=None, metavar="AGENT")
 
+    ar = sub.add_parser("agent-run", help="run an agent CLI inside a switchable terminal wrapper")
+    ar.add_argument("--agent", required=True, choices=switch_mod.SWITCH_AGENTS)
+    ar.add_argument("command", nargs=argparse.REMAINDER, help="agent command after --")
+
     sw = sub.add_parser("switch", help="hand off and open a fresh interactive session for the same or any supported agent")
     sw.add_argument("target", nargs="?", choices=switch_mod.SWITCH_AGENTS, help="target agent (default: same as source)")
     sw.add_argument("--to", dest="to_agent", choices=switch_mod.SWITCH_AGENTS, help="target agent (claude, codex, antigravity, gemini, qwen)")
@@ -1093,6 +1097,12 @@ def main(argv: list[str] | None = None) -> int:
     if not getattr(ns, "cmd", None):
         parser.print_help()
         return 0
+    if ns.cmd == "agent-run":
+        try:
+            return switch_mod.run_agent_terminal(ns.agent, ns.command, home=paths.user_home())
+        except (ValueError, OSError) as exc:
+            print(f"brain: {exc}", file=sys.stderr)
+            return 1
     handler = HANDLERS[ns.cmd]
     try:
         payload = handler(ns, paths.brain_root(), paths.user_home(), json_mode)

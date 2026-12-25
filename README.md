@@ -14,7 +14,7 @@
 同一台开发机上可能同时用 **Claude Code、Codex、Antigravity、Gemini CLI、Qwen Code**。每个 agent 会话都是冷启动：
 
 - 准则要重新说一遍，决策被反复推翻，上个 agent 做到哪了下一个不知道；
-- skill 散落在各个 harness 的 skills 目录，每个 harness 看到的集合不一致；
+- 20 个 skill 散落在 `~/.agents/skills`、`~/.claude/skills`、`~/.codex/skills`、`~/.gemini/config/skills`、`~/.qwen/skills`，Claude 看得到 20 个，Codex 只有 7 个，Antigravity 只有 6 个；
 - 复制一份到另一个 harness？马上出现两份内容、两个版本，也就是 drift。
 
 `allen-agent-brain` 的做法：
@@ -163,6 +163,7 @@ brain lesson "跨项目教训" ...
 | `brain watch-quota [--loop] [--dry-run]` | 检查活跃 agent 额度；耗尽时写兜底交接，并在源 agent 非 Claude 时自动接力到 Claude（目标仅允许 claude） |
 | `brain resume-prompt [--project [DIR]] [--from AGENT]` | 生成接力给 Claude 的续跑提示 |
 | `brain switch [target] [--to AGENT] [--from AGENT] [--project DIR] [--cwd DIR] [--did/--next/--blocker/--focus ...] [--dry-run]` | 写交接并打开新的交互会话继续任务；默认同 agent，可切到 claude/codex/antigravity/gemini/qwen |
+| `brain agent-run --agent <id> -- <cmd...>` | 终端启动器包装器：登记当前终端会话，`switch` 时在当前终端原地重启新 agent（通常由 `claude` 等 launcher 脚本自动调用） |
 | `brain hooks <status\|install\|uninstall> [--agent claude\|codex\|antigravity] [--dry-run]` | 在 harness 配置中管理 `quota-guard` hook（追加、备份、可逆；Antigravity 写 `~/.gemini/config/hooks.json` 的 `agent-brain-quota-guard` 命名 hook） |
 | `brain quota-service [--dry-run] [--uninstall]` | 安装/卸载 systemd 用户服务启动 `watch-quota --loop` |
 
@@ -209,7 +210,7 @@ brain status          # 确认 drift=0、项目状态完整
 
 基于外部额度工具 `ai-capacity --json` 的数据，自动做两件事：
 
-1. **进度提示（可选，默认关闭）**：`brain hooks install` 在 Claude Code 和 Codex 的 `UserPromptSubmit`、Antigravity 的 `PreInvocation` hook 里加入 `brain quota-guard`。每次提交 prompt / 模型调用前它记录活跃会话，并检查当前 agent 最紧张的额度窗口：
+1. **进度提示（可选，默认关闭）**：`brain hooks install` 在 Claude Code 和 Codex 的 `UserPromptSubmit` + `Stop`、Antigravity 的 `PreInvocation` + `Stop` hook 里加入 `brain quota-guard`（`Stop` 用于记录任务结束，并在上下文达阈值时等当前任务结束后再切换）。每次提交 prompt / 模型调用前它记录活跃会话，并检查当前 agent 最紧张的额度窗口：
    - 默认 `warn_below = 0` / `critical_below = 0`：**不注入任何提前提示**，让 agent 把额度跑满；避免在 10% 左右就提前收尾。
    - 若手动设成正数（如 15 / 5）：低于阈值时注入**非停止信号**的进度提示（“继续当前任务，不要提前收尾/切换”），同一 conversation 同一级别只注入一次。
 2. **耗尽兜底 + 只跨到 Claude 的自动接力**：`brain quota-service` 安装并启用 systemd 用户服务 `agent-brain-quota-watch.service`，每 30 秒跑 `brain watch-quota --loop`：
@@ -284,7 +285,8 @@ brain switch --dry-run               # 只生成计划/prompt，不写交接、�
   - 目标别名：`claude` / `claude code` / `克劳德`、`codex`、`antigravity` / `agy` / `反重力`、`gemini`、`qwen` / `qwen code`。
 - **自动上下文长度检测**（`switch.auto` 且 `switch.enabled`）：
   - `quota-guard` 从 hook payload / `transcript_path` 提取上下文 tokens（Claude JSONL 取最新 assistant usage 的 `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`）并写入 `active.json`。
-  - 超过阈值时：`quota-guard` 在 `UserPromptSubmit` 直接自动切换到**同 agent** 新会话并 block 旧 prompt，同时把用户刚提交但尚未处理的请求带入新会话续跑提示；`watch-quota` 在 `transcript` 空闲 `auto_context_idle_seconds`（默认 5s）后也触发同 agent 切换。
+  - **等当前任务结束再切换**：`quota-guard` 的 `Stop` hook 把 `active.json` 标为 `task_state=finished`，`UserPromptSubmit`/`PreInvocation` 标为 `running`；判断任务是否结束优先看 transcript（Claude JSONL 最后一条 assistant `stop_reason=end_turn` 为结束、`tool_use`/user tool_result 为运行中；Codex rollout 看 `event_msg.task_started/task_complete`），没有 transcript 时看 `task_state`。
+  - 超过阈值时：`quota-guard` 在 `Stop`（任务完成）直接自动切换到**同 agent** 新会话；在 `UserPromptSubmit`（新一轮提交、上一任务已结束）自动切换并 block 旧 prompt，把用户刚提交但尚未处理的请求带入新会话续跑提示，如果同一 session 上一任务仍在运行则顺延不打断；Antigravity 的 `PreInvocation` 每次模型调用前都会触发，只记录不切换，等到 `Stop` 再切。`watch-quota` 也在会话任务已结束（或空闲达到 `auto_context_idle_seconds` 且无法判断任务状态）时才触发同 agent 切换；任务运行中则写 `context_waiting_for_task` 等待。
   - 阈值：`switch.context_switch_tokens` 正数直接指定；否则 `context_window_tokens × context_switch_percent / 100`。默认 `context_switch_tokens = 600,000 tokens`（设为 0 时回退到 `1,000,000 × 80% = 800,000`），可按模型调整。
   - 同一 session 只自动触发一次；去重状态在 `~/.local/state/agent-brain/switch.json`。
   - 其他 agent 只有在 hook payload/transcript 能提供 token usage 时才自动检测；否则用聊天文字或 CLI 手动切换。
@@ -292,9 +294,11 @@ brain switch --dry-run               # 只生成计划/prompt，不写交接、�
 ### 目标与启动方式
 
 - 目标 agent：`claude`、`codex`、`antigravity`、`gemini`、`qwen`；默认同源 agent。
-- 目标 `claude`：走现有 failover 路由 —— `origin=vscode` 聚焦原窗口并打开右侧 Claude Code 侧边栏 helper 自动发送；`origin=terminal` 弹可见 Windows Terminal 交互 `claude`。
-- 目标其他 agent：在可见 Windows Terminal 交互窗口启动对应 CLI（默认命令见下），保留文字输入；不伪装成 VS Code 扩展界面。
-- 新会话第一条指令同时列出全局 `AGENTS.md` / `DECISIONS.md` / `LESSONS.md`（全局契约始终生效）与本项目的 `.context/PROJECT_STATE.md`、`PLAN.md`、`DECISIONS.md`、`LESSONS.md`（项目交接主来源）；有项目交接时不读取全局 brain 的 `PROJECT_STATE.md`，也不再把 `~/.local/state/agent-brain/.../prompt-*.md` 当交接文件；没有项目交接时使用空模板兜底。完整续跑提示仍写 `~/.local/state/agent-brain/switch/prompt-*.md` 作为日志/排障备份；脚本与日志同目录。
+- **自动进入新会话（免 trust/更新提示）**：切换 launch 前会自动准备目标 agent 的信任配置——`codex` 在 `~/.codex/config.toml` 追加缺失的 `[projects."<git根或cwd>"] trust_level = "trusted"`（已存在的段不覆盖），默认命令带 `--dangerously-bypass-hook-trust -c check_for_update_on_startup=false` 跳过 hooks 复核与更新弹窗；`antigravity` 把 cwd 加入 `~/.gemini/antigravity-cli/settings.json` 的 `trustedWorkspaces`（保留其它键）；`gemini` 默认命令带 `--skip-trust`。`--dry-run` 不改任何配置。
+- **终端原位切换（推荐）**：由 `brain agent-run` 包装器启动的终端会话（例如 `~/.local/bin/claude` 里 `exec brain agent-run --agent claude -- <真实 claude 二进制> "$@"`，示例见 `contrib/launchers/README.md`）会记录 `terminal_token`/`agent_pid`；触发自动上下文切换、聊天文字切换或 `brain switch` 时，brain 写 `relaunch/<token>.json` 并让旧进程退出，包装器在**同一终端**直接 exec 新的 agent 命令和首条指令（Claude 的 `UserPromptSubmit` 返回 `{"continue":false,...}` 停止旧 prompt），不新开窗口、不进 VS Code。包装器已设 `AGENT_BRAIN_IN_TERMINAL=1`，递归启动时不会嵌套。
+- 未走包装器的会话沿用原路由：目标 `claude` 走 failover 路由（`origin=vscode` 聚焦原窗口右侧 Claude Code 侧边栏 helper 自动发送；`origin=terminal` 弹可见 Windows Terminal 交互 `claude`）；其他目标 agent 在可见 Windows Terminal 交互窗口启动对应 CLI（默认命令见下）。
+- `origin` 检测只认真正的 VS Code server/extensionHost/ptyHost/集成终端 shell/wslServer/code-server 进程；agent 原生二进制位于 `~/.vscode-server/extensions/...` 时不会被误判为 VS Code（终端启动的 Claude 仍是 `terminal`）。
+- 新会话第一条指令同时列出全局 `AGENTS.md` / `DECISIONS.md` / `LESSONS.md`（全局契约始终生效）与本项目的 `.context/PROJECT_STATE.md`、`PLAN.md`、`DECISIONS.md`、`LESSONS.md`（项目交接主来源）；有项目交接时不读取全局 brain 的 `PROJECT_STATE.md`，也不再把 `~/.local/state/agent-brain/.../prompt-*.md` 当交接文件；没有项目交接时使用空模板兜底。指令里还直接附带简洁任务摘要：当前焦点、前 3 条有意义的 Next actions（跳过占位/模板项，过长截断）、最近一次非模板交接的 Next 行动与已知阻塞，新会话不用先翻文件就知道下一步做什么。完整续跑提示仍写 `~/.local/state/agent-brain/switch/prompt-*.md` 作为日志/排障备份；脚本与日志同目录。
 - 交接默认追加 `(switch) 会话因聊天文字切换：from → to` / `(switch) 会话切换：from → to（手动/CLI）` / `(auto) 会话因上下文过长切换：from → to（约 N tokens，阈值 T）`。
 
 可选配置（`~/.config/agent-brain/config.json`，缺省见 `brain/quota.py` 的 `DEFAULT_SWITCH`）：
@@ -310,9 +314,9 @@ brain switch --dry-run               # 只生成计划/prompt，不写交接、�
     "auto_context_idle_seconds": 5,
     "commands": {
       "claude": ["claude", "{prompt}"],
-      "codex": ["codex", "{prompt}"],
+      "codex": ["codex", "--dangerously-bypass-hook-trust", "-c", "check_for_update_on_startup=false", "{prompt}"],
       "antigravity": ["agy", "-i", "{prompt}"],
-      "gemini": ["gemini", "-i", "{prompt}"],
+      "gemini": ["gemini", "--skip-trust", "-i", "{prompt}"],
       "qwen": ["qwen", "-i", "{prompt}"]
     },
     "terminal_command": ["wt.exe", "-w", "-1", "new-tab", "wsl.exe", "-d", "{distro}", "--", "bash", "{script}"]
@@ -358,6 +362,7 @@ brain switch --dry-run               # 只生成计划/prompt，不写交接、�
 | `~/.local/state/agent-brain/active.json` | 最近一次 hook 记录的活跃 agent/项目/session |
 | `~/.local/state/agent-brain/watch.json` | watcher 去重状态（同一 session 只触发一次） |
 | `~/.local/state/agent-brain/{guard,watch}.log`、`failover/claude-*.log` | 警告/触发/failover 日志 |
+| `~/.local/state/agent-brain/terminal/`、`relaunch/` | `brain agent-run` 终端包装器的运行登记与同终端重启请求 |
 | `~/.local/state/agent-brain/switch/`、`switch.json` | 会话切换的 prompt/脚本/日志，以及自动上下文切换的 per-session 去重状态 |
 | `~/.config/systemd/user/agent-brain-quota-watch.service` | watcher 用户服务（`brain quota-service` 管理） |
 | `~/.local/bin/brain` | → `bin/brain`（若 `~/.local/bin` 存在） |

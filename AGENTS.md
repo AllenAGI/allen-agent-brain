@@ -127,6 +127,7 @@
 - 收到额度提示注入（`额度进度提示 / 额度即将耗尽`）：这只是进度提醒，**不是停止信号**；继续完成当前任务，不要提前收尾、不要提前停止或切换 agent。额度真正耗尽时 `watch-quota` 会自动写兜底交接并只接力到 Claude（Claude 自己耗尽则只写交接并停下，不跨到其他 agent）。
 - 自动接力规则：只有 `watch-quota` 的兜底机制可以把**非 Claude** 的耗尽会话接到 Claude；**绝不把任何会话自动跨到 Claude 以外的 agent**，Claude 自己耗尽时只写交接并停下。
 - 会话切换：上下文过长或用户用文字/CLI 要求切换时，用 `brain switch`（或聊天触发词 `切换会话` / `切到 <agent>`）写 `(switch)`/`(auto)` 交接并打开新的交互会话；目标默认同 agent，也可显式切到 claude/codex/antigravity/gemini/qwen。自动上下文切换阈值默认 80% × 1M tokens，可在 `switch` 配置调整；切换只换会话/agent，不放宽任何护栏。
+- 桌面端任务分流（`DR-019`）：遇到中长独立联网调研、长文案/长摘要翻译，或**非涉密且不直接改仓**的代码交付物（独立脚本/原型、脱敏报错排查、方案对比、测试用例清单、设计文档初稿）时，优先走 `gemini-desktop-task` skill（`~/.agents/skills/gemini-desktop-task/scripts/gemini-desktop send --new --wait --timeout 120`，默认 `Neon`，完成后自动最小化）；一句话极简问答由当前会话直接答，所有直接改仓/调试/测试/敏感任务留在当前会话（或 `brain switch`），桌面端不可用/超时自动回退。
 - 测试在**你没改过的**地方突然失败：**停**，先看变更集，不要"修"测试。
 - 依赖/输入缺失、没有匹配项：**停下上报**，不要编默认值。
 - `brain sync` 报告 collision：**保留现状**，把报告交给用户，不要绕过。

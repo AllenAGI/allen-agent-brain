@@ -39,3 +39,9 @@ Entry format:
 **Mistake:** helper 固定等 1.2s 并调用 claude-vscode.focus，在 webview 尚未 attach 或失焦时写 ready，submit 的 Ctrl+Enter 丢失，预填 prompt 停在输入框未发出。
 **Rule:** sidebar.open 后再等 webview 加载，连续两次聚焦 claudeVSCodeSidebarSecondary.focus（回退 claudeVSCodeSidebar.focus）并延迟后写 ready；必须实测看到 io_message 才算自动发送验证通过。
 **Context:** contrib/vscode/agent-brain-failover/extension.js 与 brain/quota.py _launch_vscode submit 流程
+
+## [2026-12-24] 宿主环境检测不能匹配 agent 自身二进制路径子串
+
+**Mistake:** detect_origin 用子串 .vscode-server 判断 VS Code，而 ~/.local/bin/claude 常 exec ~/.vscode-server/extensions/.../claude，导致独立终端会话被误判为 origin=vscode，切换被送进 VS Code 侧栏。
+**Rule:** 判断进程来源/宿主时只匹配宿主自身角色进程（extensionHost/ptyHost/server-main.js/shellIntegration/wslServer/code-server 边界），并把 agent CLI 自身路径纳入反例测试；终端会话切换应经 brain agent-run 在当前终端原地重启，不弹新窗口。
+**Context:** brain/quota.py detect_origin、brain/switch.py 切换路由、tests/test_brain.py 的 _cmdline_is_vscode 与 terminal switch 端到端测试
